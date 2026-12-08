@@ -107,6 +107,26 @@ impl ChatMode {
     }
 }
 
+// ─── F4 edit mode markers ───
+
+/// Which marker a click landed on. Hit regions are recorded from the
+/// actual rendered spans, not reconstructed from guessed columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditMarker {
+    Edit,
+    Delete,
+}
+
+/// Screen-space rectangle occupied by one edit-mode marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditMarkerHit {
+    pub msg: usize,
+    pub marker: EditMarker,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkflowDialogFocus {
     List,
@@ -1445,6 +1465,8 @@ pub enum PressedButton {
     LspDialogCancel,
     QuitConfirmYes,
     QuitConfirmNo,
+    DeleteMessageYes,
+    DeleteMessageNo,
     /// The OK button of a [`MessageBox`] (About / Retry Paused).
     MessageBoxOk,
     /// The `[ send ► ]` button on the input box.
@@ -1488,6 +1510,10 @@ pub struct App {
     pub about_message: String,
     pub show_quit_confirm: bool,
     pub quit_confirm_focus: crate::ui::ConfirmFocus,
+    /// Modal confirmation for the edit-mode ✖ action. Deletion is not
+    /// performed until Yes is chosen (Enter/Y or a full mouse click).
+    pub show_delete_confirm: bool,
+    pub delete_confirm_focus: crate::ui::ConfirmFocus,
     pub is_loading: bool,
     pub retrying: bool,
     /// Index into `SPINNERS` — which spinner style the throbber shows
@@ -1612,6 +1638,51 @@ pub struct App {
     pub cached_output: Vec<Line<'static>>,
     pub cached_wrapped: Vec<Line<'static>>,
     pub cached_msg_count: usize,
+    /// Incremented whenever message contents change, including edits
+    /// that leave `messages.len()` unchanged. The renderer compares it
+    /// with `cached_history_revision` instead of relying on length.
+    pub history_revision: u64,
+    pub cached_history_revision: u64,
+    /// Message-index → first wrapped-line-index map, rebuilt together
+    /// with `cached_output` (see `cached_msg_lines`). Lets edit mode
+    /// point at the wrapped line its ✎/✖ markers sit beside and lets
+    /// mouse clicks map a screen row back to a message.
+    pub cached_msg_lines: Vec<usize>,
+    /// Actual inner height of the output panel, updated by every
+    /// render. Edit-mode scrolling uses this instead of guessing from
+    /// the terminal height (status/input/hint/keybar rows vary).
+    pub output_height: u16,
+    /// Top-left corner of the output panel in the latest frame. Mouse
+    /// row mapping must use this real origin, not a hardcoded menu row.
+    pub output_origin: (u16, u16),
+    /// Exact screen rectangles of the currently visible [✎]/[✖]
+    /// spans. Rebuilt by `render_output`; mouse hit-testing uses these
+    /// directly, including the panel origin and current scroll offset.
+    pub edit_marker_hits: Vec<EditMarkerHit>,
+    /// Display widths of the pencil and cross marker spans used by the
+    /// cached edit-mode lines.
+    pub cached_edit_marker_widths: (u16, u16),
+    /// The edit-mode flag the cache was built with; a mismatch with
+    /// `edit_mode` forces a re-render (markers appear/disappear).
+    pub cached_edit_mode: bool,
+    /// The edit-mode selection the cache was built with; moving the
+    /// cursor re-renders so the highlight follows.
+    pub cached_edit_selection: usize,
+    /// Set when entering edit mode. Resolved after the fresh wrapped
+    /// lines exist so F4 always lands on the true maximum scroll, not
+    /// a position computed from the previous cache.
+    pub edit_enter_at_end: bool,
+    /// True while F4 edit mode is on: every message in the context
+    /// shows [✎] edit and [✖] delete markers beside it.
+    pub edit_mode: bool,
+    /// In edit mode: which message the cursor is on (message index).
+    pub edit_selection: usize,
+    /// True while the ✎ editor for `edit_selection` is open; the input
+    /// box edits the selected message's text instead of sending.
+    pub editing_message: bool,
+    /// Wrapped-line index the edit-mode cursor currently sits on
+    /// (drives the [✎]/[✖] highlight row).
+    pub edit_cursor_line: usize,
     pub cached_streaming_len: usize,
     pub cached_streaming_thinking_len: usize,
     pub cached_width: u16,
@@ -1650,14 +1721,14 @@ pub struct App {
     pub pending_continuation: bool,
     pub continuation_count: u32,
     /// Requests sent since the session started (new/load). Used by the
-    /// `once` param policy: `once <param>` is sent only when this is 0,
-    /// i.e. on the very first request of the session.
+    /// `once` param policy: `once <param>` is sent when this is 0 (the
+    /// session's first request) and on every silent auto-restart.
     pub request_count: u32,
-    /// Automatic "continue" nudges sent this turn because the model stopped
+    /// Automatic silent retries sent this turn because the model stopped
     /// with `finish_reason="stop"` right after an unfinished-looking text
     /// (see `needs_continuation`). Reset on fresh user input.
     pub auto_continue_count: u32,
-    /// Configured per-turn budget for automatic "continue" nudges.
+    /// Configured per-turn budget for automatic silent retries.
     pub max_auto_continues: u32,
     /// Token usage received mid-stream (via `StreamChunk::Stats`) that has not
     /// been committed to `token_stats` yet.
@@ -1758,6 +1829,8 @@ impl App {
             ),
             show_quit_confirm: false,
             quit_confirm_focus: crate::ui::ConfirmFocus::No,
+            show_delete_confirm: false,
+            delete_confirm_focus: crate::ui::ConfirmFocus::No,
             is_loading: false,
             retrying: false,
             spinner_idx: 0,
@@ -1853,6 +1926,20 @@ impl App {
             cached_output: Vec::new(),
             cached_wrapped: Vec::new(),
             cached_msg_count: 0,
+            history_revision: 0,
+            cached_history_revision: u64::MAX,
+            cached_msg_lines: Vec::new(),
+            output_height: 1,
+            output_origin: (0, 1),
+            edit_marker_hits: Vec::new(),
+            cached_edit_marker_widths: (0, 0),
+            cached_edit_mode: false,
+            cached_edit_selection: usize::MAX,
+            edit_enter_at_end: false,
+            edit_mode: false,
+            edit_selection: 0,
+            editing_message: false,
+            edit_cursor_line: 0,
             cached_streaming_len: 0,
             cached_streaming_thinking_len: 0,
             cached_width: 0,
@@ -1977,12 +2064,12 @@ impl App {
         }
 
         match key.code {
-            // F6 (Workflow), F7 (Stop), F8 (Term/CloseTerm), F9 (Menu),
-            // F10 (Exit) — shared with the keybar mouse hit-test
-            // (`function_key_action`). Note: while the terminal panel
-            // holds keyboard focus these keys go to the PTY instead
-            // (see the terminal-focus block above).
-            KeyCode::F(n) if (6..=10).contains(&n) => {
+            // F4 (Edit), F6 (Workflow), F7 (Stop), F8 (Term/CloseTerm),
+            // F9 (Menu), F10 (Exit) — shared with the keybar mouse
+            // hit-test (`function_key_action`). Note: while the terminal
+            // panel holds keyboard focus these keys go to the PTY
+            // instead (see the terminal-focus block above).
+            KeyCode::F(n) if n == 4 || (6..=10).contains(&n) => {
                 self.function_key_action(n);
                 return;
             }
@@ -2034,6 +2121,10 @@ impl App {
             self.handle_quit_confirm_key(key);
             return;
         }
+        if self.show_delete_confirm {
+            self.handle_delete_confirm_key(key);
+            return;
+        }
         if self.show_about {
             self.handle_about_key(key);
             return;
@@ -2070,10 +2161,53 @@ impl App {
             self.handle_theme_dialog_key(key);
             return;
         }
+        if self.edit_mode {
+            self.handle_edit_mode_key(key);
+            return;
+        }
         match self.input_mode {
             InputMode::Normal => self.handle_output_key(key),
             InputMode::Input => self.handle_input_key(key),
             InputMode::Menu => self.handle_menu_key(key),
+        }
+    }
+
+    /// Key handling while F4 edit mode is active. The ✎ editor reuses
+    /// the normal textarea bindings; otherwise the output panel turns
+    /// into a message selector.
+    fn handle_edit_mode_key(&mut self, key: KeyEvent) {
+        if self.editing_message {
+            match key.code {
+                KeyCode::Esc => self.cancel_message_edit(),
+                KeyCode::Enter if key.modifiers != KeyModifiers::ALT => {
+                    self.commit_message_edit()
+                }
+                _ => self.handle_input_key(key),
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.exit_edit_mode(),
+            // Ordinary output scrolling is unchanged in edit mode and
+            // never changes which message is selected for editing.
+            KeyCode::Up => self.scroll_up(),
+            KeyCode::Down => self.scroll_down(),
+            KeyCode::PageUp => self.page_up(),
+            KeyCode::PageDown => self.page_down(),
+            KeyCode::Home => self.home(),
+            KeyCode::End => self.end(),
+            // Message selection has dedicated keys: previous / next.
+            KeyCode::Char('p') | KeyCode::Char('P') => self.edit_move(-1),
+            KeyCode::Char('n') | KeyCode::Char('N') => self.edit_move(1),
+            KeyCode::Enter | KeyCode::Char('e') => self.begin_message_edit(),
+            KeyCode::Delete | KeyCode::Char('d') | KeyCode::Char('x') => {
+                self.request_delete_selected_message()
+            }
+            KeyCode::Tab => {
+                // Keep focus semantics predictable: edit mode always
+                // operates on the output panel.
+            }
+            _ => {}
         }
     }
 
@@ -2579,6 +2713,288 @@ impl App {
         self.scroll_offset = u16::MAX;
     }
 
+    // ─── F4 edit mode: remove / edit messages in the context ───
+
+    /// Toggle edit mode (F4). On entry the cursor lands on the last
+    /// message; on exit any open message editor is discarded. Refused
+    /// while a request is in flight — deleting mid-stream would race
+    /// the tool-call / continuation machinery.
+    pub fn toggle_edit_mode(&mut self) {
+        if self.edit_mode {
+            self.exit_edit_mode();
+            return;
+        }
+        if self.is_loading {
+            self.status_message =
+                "⚠ Stop the request (F7) before editing the context".to_string();
+            return;
+        }
+        self.edit_mode = true;
+        self.edit_selection = self.messages.len().saturating_sub(1);
+        self.edit_cursor_line = 0;
+        // Resolve the end position only after the fresh marker-bearing
+        // lines exist. The selected message is the last one; its marker
+        // can be brought into view explicitly with N/P if its body is
+        // longer than the viewport.
+        self.auto_scroll = true;
+        self.scroll_offset = u16::MAX;
+        self.edit_enter_at_end = true;
+        self.focus = Focus::Output;
+        self.input_mode = InputMode::Normal;
+        self.selection_start = None;
+        self.selection_end = None;
+        self.selecting = false;
+        self.status_message = "Editing context".to_string();
+    }
+
+    /// Leave edit mode, discarding any open message editor.
+    pub fn exit_edit_mode(&mut self) {
+        if self.editing_message {
+            self.cancel_message_edit();
+        }
+        self.edit_mode = false;
+        self.status_message = "Edit mode off".to_string();
+    }
+
+    /// True when `idx` is inside the message list.
+    fn edit_target_valid(&self, idx: usize) -> bool {
+        idx < self.messages.len()
+    }
+
+    /// The (kind label, editable text) payload for the ✎ editor.
+    /// Tool calls edit their arguments JSON; tool results edit their
+    /// content; file messages edit the file body.
+    fn message_edit_payload(&self, idx: usize) -> Option<(String, String)> {
+        let msg = self.messages.get(idx)?;
+        let payload = match msg {
+            ChatMessage::User { .. } => ("message".to_string(), self.message_text(idx)),
+            ChatMessage::Assistant { .. } => ("message".to_string(), self.message_text(idx)),
+            ChatMessage::System { .. } => ("message".to_string(), self.message_text(idx)),
+            ChatMessage::App { .. } => ("message".to_string(), self.message_text(idx)),
+            ChatMessage::Thinking { .. } => ("message".to_string(), self.message_text(idx)),
+            ChatMessage::FileContent { name, content, .. } => {
+                (format!("file {}", name), content.clone())
+            }
+            ChatMessage::ToolCall { name, arguments, .. } => {
+                (format!("{} arguments", name), arguments.clone())
+            }
+            ChatMessage::ToolResult { name, content, .. } => {
+                (format!("{} result", name), content.clone())
+            }
+        };
+        Some(payload)
+    }
+
+    /// The plain text of a text-carrying message (User/Assistant/
+    /// System/App/Thinking). Empty for the other variants.
+    fn message_text(&self, idx: usize) -> String {
+        match self.messages.get(idx) {
+            Some(
+                ChatMessage::User { text, .. }
+                | ChatMessage::Assistant { text, .. }
+                | ChatMessage::System { text, .. }
+                | ChatMessage::App { text, .. }
+                | ChatMessage::Thinking { text, .. },
+            ) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Open the ✎ editor for the selected message: its text is loaded
+    /// into the input box; Enter commits back into the message instead
+    /// of sending a request.
+    pub fn begin_message_edit(&mut self) {
+        if !self.edit_mode {
+            return;
+        }
+        let idx = self.edit_selection;
+        let Some((_kind, text)) = self.message_edit_payload(idx) else {
+            return;
+        };
+        self.editing_message = true;
+        self.textarea = TextArea::default();
+        for (i, line) in text.lines().enumerate() {
+            if i > 0 {
+                self.textarea.insert_newline();
+            }
+            self.textarea.insert_str(line);
+        }
+        self.focus = Focus::Input;
+        self.input_mode = InputMode::Input;
+        self.status_message = "Editing context".to_string();
+    }
+
+    /// Commit the input-box text back into the edited message, keeping
+    /// its timestamp, and return to edit mode.
+    pub fn commit_message_edit(&mut self) {
+        if !self.editing_message {
+            return;
+        }
+        let idx = self.edit_selection;
+        let new_text = self.textarea.lines().join("\n");
+        self.textarea = TextArea::default();
+        self.editing_message = false;
+        if !self.edit_target_valid(idx) {
+            return;
+        }
+        match &mut self.messages[idx] {
+            ChatMessage::User { text, .. }
+            | ChatMessage::Assistant { text, .. }
+            | ChatMessage::System { text, .. }
+            | ChatMessage::App { text, .. }
+            | ChatMessage::Thinking { text, .. } => *text = new_text,
+            ChatMessage::FileContent { content, .. } => *content = new_text,
+            ChatMessage::ToolCall { arguments, .. } => *arguments = new_text,
+            ChatMessage::ToolResult { content, .. } => *content = new_text,
+        }
+        self.history_revision = self.history_revision.wrapping_add(1);
+        self.focus = Focus::Output;
+        self.input_mode = InputMode::Normal;
+        self.status_message = format!("Message #{} updated", idx + 1);
+        self.autosave_session();
+    }
+
+    /// Discard the open ✎ editor without touching the message.
+    pub fn cancel_message_edit(&mut self) {
+        if !self.editing_message {
+            return;
+        }
+        self.editing_message = false;
+        self.textarea = TextArea::default();
+        self.focus = Focus::Output;
+        self.input_mode = InputMode::Normal;
+        self.status_message = "Edit cancelled".to_string();
+    }
+
+    /// Delete the selected message (✖ / Del). A tool result whose call
+    /// is deleted too goes with it (and vice versa) so the API never
+    /// sees an orphaned tool_call / tool role pair; a warning is shown
+    /// when that happens.
+    pub fn delete_selected_message(&mut self) {
+        if !self.edit_mode || !self.edit_target_valid(self.edit_selection) {
+            return;
+        }
+        let idx = self.edit_selection;
+        let removed = self.messages.remove(idx);
+        let mut extra = 0usize;
+        // Keep tool call ↔ result pairs intact: deleting one side
+        // removes its partner, otherwise the next request carries an
+        // orphaned tool_call_id (hard 400 on cloud APIs).
+        match removed {
+            ChatMessage::ToolCall { tool_call_id: Some(id), .. } => {
+                if let Some(pos) = self.messages.iter().position(|m| {
+                    matches!(m, ChatMessage::ToolResult { tool_call_id: Some(rid), .. } if *rid == id)
+                }) {
+                    self.messages.remove(pos);
+                    extra += 1;
+                }
+            }
+            ChatMessage::ToolResult { tool_call_id: Some(id), .. } => {
+                if let Some(pos) = self.messages.iter().position(|m| {
+                    matches!(m, ChatMessage::ToolCall { tool_call_id: Some(cid), .. } if *cid == id)
+                }) {
+                    self.messages.remove(pos);
+                    extra += 1;
+                }
+            }
+            _ => {}
+        }
+        if self.edit_selection >= self.messages.len() {
+            self.edit_selection = self.messages.len().saturating_sub(1);
+        }
+        // Invalidate both history and wrapped output immediately. A
+        // length check alone misses same-length text edits, and stale
+        // marker hit regions must never survive a deletion.
+        self.history_revision = self.history_revision.wrapping_add(1);
+        self.edit_marker_hits.clear();
+        self.scroll_edit_selection_into_view();
+        self.status_message = if extra > 0 {
+            format!("Message removed (its tool pair went with it) — {} left", self.messages.len())
+        } else {
+            format!("Message removed — {} left", self.messages.len())
+        };
+        self.autosave_session();
+    }
+
+    /// Move the edit-mode cursor by `delta` messages (clamped).
+    pub fn edit_move(&mut self, delta: i64) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let last = self.messages.len() as i64 - 1;
+        let next = (self.edit_selection as i64 + delta).clamp(0, last);
+        self.edit_selection = next as usize;
+        self.scroll_edit_selection_into_view();
+    }
+
+    /// Mouse handling in edit mode. The marker regions come straight
+    /// from the rendered spans, so panel position, scrolling, and span
+    /// widths cannot make the visible and clickable markers disagree.
+    fn handle_edit_mode_click(&mut self, col: u16, row: u16) {
+        self.focus = Focus::Output;
+        self.input_mode = InputMode::Normal;
+        self.auto_scroll = false;
+        if let Some(hit) = self.edit_marker_hits.iter().find(|hit| {
+            hit.y == row && col >= hit.x && col < hit.x.saturating_add(hit.width)
+        }) {
+            let (msg, marker) = (hit.msg, hit.marker);
+            self.edit_selection = msg;
+            match marker {
+                EditMarker::Edit => self.begin_message_edit(),
+                EditMarker::Delete => self.request_delete_selected_message(),
+            }
+            return;
+        }
+        if let Some(msg_idx) = self.message_at_row(row) {
+            self.edit_selection = msg_idx;
+            self.scroll_edit_selection_into_view();
+        }
+    }
+
+    /// Map a screen row in the output panel to a message index using
+    /// the wrapped-line map built by the renderer. Returns None when
+    /// the row is outside the history (border / blank area).
+    pub fn message_at_row(&self, row: u16) -> Option<usize> {
+        let idx = self.output_line_at_row(row)?;
+        self.message_for_wrapped_line(idx)
+    }
+
+    /// Message whose block contains wrapped line `line`.
+    pub fn message_for_wrapped_line(&self, line: usize) -> Option<usize> {
+        if self.cached_msg_lines.is_empty() {
+            return None;
+        }
+        match self.cached_msg_lines.binary_search(&line) {
+            Ok(i) => Some(i.min(self.messages.len().saturating_sub(1))),
+            Err(0) => None,
+            Err(i) => Some((i - 1).min(self.messages.len().saturating_sub(1))),
+        }
+    }
+
+    /// Keep the selected message's marker visible after N/P, clicking,
+    /// or deletion. Ordinary arrow/page scrolling does not call this,
+    /// so text scrolling and message selection stay independent.
+    fn scroll_edit_selection_into_view(&mut self) {
+        let first = self
+            .cached_msg_lines
+            .get(self.edit_selection)
+            .copied()
+            .unwrap_or(0);
+        self.edit_cursor_line = first;
+        let visible = self.output_height.max(1) as usize;
+        self.auto_scroll = false;
+        let max_scroll = self.cached_wrapped.len().saturating_sub(visible);
+        if first < self.scroll_offset as usize {
+            self.scroll_offset = first.min(u16::MAX as usize) as u16;
+        } else if first >= self.scroll_offset as usize + visible {
+            self.scroll_offset = first
+                .saturating_add(1)
+                .saturating_sub(visible)
+                .min(max_scroll)
+                .min(u16::MAX as usize) as u16;
+        }
+    }
+
     /// Pick a random spinner style for the next request's throbber.
     /// Time-based pseudo-randomness is plenty for cosmetic variety —
     /// no need for a rand dependency.
@@ -2666,15 +3082,15 @@ impl App {
 
     /// Drains pending stream chunks. Returns true when anything was
     /// consumed (i.e. the UI needs a redraw).
-    /// Handle a stalled turn (empty response / dead stream) by auto-sending
-    /// "continue", reusing the same budget as the mid-thought auto-continue
-    /// mechanism (`max_auto_continues`). Returns true when a retry was kicked
-    /// off (the caller should `break` out of the stream loop without
-    /// clearing `response_rx`/`is_loading`).
+    /// Handle a stalled turn (empty response / dead stream) by resending the
+    /// existing conversation without adding a user message. Uses the same
+    /// budget as mid-thought auto-continuation (`max_auto_continues`).
+    /// Returns true when a retry was kicked off (the caller should `break`
+    /// out of the stream loop without clearing `response_rx`/`is_loading`).
     fn maybe_auto_continue(&mut self, reason: &str) -> bool {
         if self.auto_continue_count >= self.max_auto_continues {
             self.messages.push(ChatMessage::app(format!(
-                "Auto-continue limit ({}) reached — type \"continue\" to keep going.",
+                "Auto-continue limit ({}) reached — send a new message to keep going.",
                 self.max_auto_continues
             )));
             return false;
@@ -2683,16 +3099,17 @@ impl App {
         self.log_event(
             "AUTO_CONTINUE",
             &format!(
-                "attempt {}/{} ({})",
+                "silent attempt {}/{} ({})",
                 self.auto_continue_count, self.max_auto_continues, reason
             ),
         );
         self.messages.push(ChatMessage::app(format!(
-            "{} — auto-sending \"continue\" ({}/{}).",
+            "{} — retrying without a new message ({}/{}).",
             reason, self.auto_continue_count, self.max_auto_continues
         )));
         self.set_auto_scroll();
-        self.send_to_ollama_async_with(Some("continue".to_string()));
+        // An empty override is an internal request with no new chat message.
+        self.send_to_ollama_async_with(Some(String::new()));
         true
     }
 
@@ -2938,10 +3355,8 @@ impl App {
                             self.log_event("ASSISTANT", &text);
                             // Kimi-K3 sometimes sends finish_reason="stop" right after a
                             // transitional sentence ("Let me run the full suite:") instead
-                            // of the tool call it announced. The loop only continues on
-                            // tool calls, so the run stalled until the user typed
-                            // "continue" — detect the unfinished-looking text and send it
-                            // automatically.
+                            // of the tool call it announced. Retry the same conversation
+                            // without adding a user message when the text looks unfinished.
                             let unfinished = self.chat_mode.uses_tools() && needs_continuation(&text);
                             let wants_more = unfinished
                                 && self.auto_continue_count < self.max_auto_continues;
@@ -2953,21 +3368,21 @@ impl App {
                                 self.log_event(
                                     "AUTO_CONTINUE",
                                     &format!(
-                                        "attempt {}/{}",
+                                        "silent attempt {}/{}",
                                         self.auto_continue_count, self.max_auto_continues
                                     ),
                                 );
                                 self.messages.push(ChatMessage::app(format!(
-                                    "Model stopped mid-thought — auto-sending \"continue\" ({}/{})...",
+                                    "Model stopped mid-thought — retrying without a new message ({}/{})...",
                                     self.auto_continue_count, self.max_auto_continues
                                 )));
                                 self.set_auto_scroll();
-                                self.send_to_ollama_async_with(Some("continue".to_string()));
+                                self.send_to_ollama_async_with(Some(String::new()));
                                 break;
                             }
                             if unfinished {
                                 self.messages.push(ChatMessage::app(format!(
-                                    "Auto-continue limit ({}) reached — type \"continue\" to keep going.",
+                                    "Auto-continue limit ({}) reached — send a new message to keep going.",
                                     self.max_auto_continues
                                 )));
                             }
@@ -3413,8 +3828,12 @@ impl App {
             None
         };
         let max_retries = self.max_retries;
-        // `once <param>` policy: only the session's first request counts.
-        let first_request = self.request_count == 0;
+        // `once <param>` policy: the session's first request counts, and
+        // so does each silent auto-restart. Mistral gateways need the
+        // reasoning parameter again when resuming a stalled conversation,
+        // but ordinary user follow-ups and tool rounds still omit it.
+        let silent_restart = override_prompt.as_deref() == Some("");
+        let first_request = self.request_count == 0 || silent_restart;
         self.request_count += 1;
 
         self.log_event(
@@ -4142,6 +4561,10 @@ impl App {
             self.handle_quit_confirm_click(col, row, width, height, ClickPhase::Press);
             return;
         }
+        if self.show_delete_confirm {
+            self.handle_delete_confirm_click(col, row, width, height, ClickPhase::Press);
+            return;
+        }
         if self.show_about {
             self.handle_about_dialog_click(col, row, width, height, ClickPhase::Press);
             return;
@@ -4195,7 +4618,10 @@ impl App {
 
         if row >= input_start && row <= input_bottom {
             if row == input_bottom && !self.textarea.lines().join("").trim().is_empty() {
-                if self.is_loading {
+                if self.editing_message {
+                    // ✎ editor open: the send button commits the edit.
+                    self.pressed_button = Some(PressedButton::Send);
+                } else if self.is_loading {
                     self.status_message =
                         "⚠ Request in progress — wait for it to finish before sending"
                             .to_string();
@@ -4209,6 +4635,10 @@ impl App {
             self.input_mode = InputMode::Input;
             self.focus = Focus::Input;
         } else if row > 0 && row < input_start {
+            if self.edit_mode {
+                self.handle_edit_mode_click(col, row);
+                return;
+            }
             if col == scrollbar_col {
                 self.scrollbar_dragging = true;
                 self.scrollbar_click_to(row, input_start);
@@ -4256,6 +4686,10 @@ impl App {
     /// handler and keybar mouse clicks.
     fn function_key_action(&mut self, n: u8) {
         match n {
+            4 => {
+                // Edit mode — ✎/✖ markers beside every context message.
+                self.toggle_edit_mode();
+            }
             6 => {
                 // Workflow changer — opens the workflow dialog.
                 self.open_workflow_dialog();
@@ -4288,11 +4722,12 @@ impl App {
     }
 
     fn output_line_at_row(&self, row: u16) -> Option<usize> {
-        if row < 2 {
+        let content_top = self.output_origin.1.saturating_add(1);
+        if row < content_top {
             return None;
         }
-        let idx = self.scroll_offset as usize + (row - 2) as usize;
-        if idx < self.cached_wrapped.len() {
+        let idx = self.scroll_offset as usize + (row - content_top) as usize;
+        if idx < self.cached_wrapped.len() && row < content_top + self.output_height {
             Some(idx)
         } else {
             None
@@ -4384,6 +4819,11 @@ impl App {
                     self.handle_quit_confirm_click(col, row, width, height, ClickPhase::Release);
                 }
             }
+            PressedButton::DeleteMessageYes | PressedButton::DeleteMessageNo => {
+                if self.show_delete_confirm {
+                    self.handle_delete_confirm_click(col, row, width, height, ClickPhase::Release);
+                }
+            }
             PressedButton::MessageBoxOk => {
                 if self.show_about {
                     self.handle_about_dialog_click(col, row, width, height, ClickPhase::Release);
@@ -4396,7 +4836,15 @@ impl App {
                 // border is the send button's clickable area)?
                 let input_bottom = height.saturating_sub(2 + self.bottom_rows());
                 let has_text = !self.textarea.lines().join("").trim().is_empty();
-                if row == input_bottom && has_text && !self.is_loading {
+                if row != input_bottom {
+                    return;
+                }
+                // While the ✎ editor is open the input box edits a
+                // context message, so "send" commits that edit instead
+                // of firing a request.
+                if self.editing_message {
+                    self.commit_message_edit();
+                } else if has_text && !self.is_loading {
                     self.send_to_ollama_async();
                 }
             }
@@ -5690,6 +6138,100 @@ impl App {
         self.quit_confirm_focus = crate::ui::ConfirmFocus::No;
     }
 
+    /// The edit-mode deletion confirmation. Shared by rendering and
+    /// mouse hit-testing so both always use identical geometry/text.
+    pub fn delete_confirmation_box(&self) -> crate::ui::ConfirmationBox {
+        let pair_note = match self.messages.get(self.edit_selection) {
+            Some(ChatMessage::ToolCall { .. } | ChatMessage::ToolResult { .. }) => {
+                "\nIts paired tool call/result is removed too."
+            }
+            _ => "",
+        };
+        crate::ui::ConfirmationBox::new(
+            "Remove Message",
+            &format!(
+                "Remove message #{} from the context?{}",
+                self.edit_selection + 1,
+                pair_note
+            ),
+        )
+        .with_labels("Remove", "Cancel")
+    }
+
+    /// Open the confirmation instead of deleting immediately. The
+    /// selection is frozen while the modal is open.
+    fn request_delete_selected_message(&mut self) {
+        if self.edit_target_valid(self.edit_selection) {
+            self.show_delete_confirm = true;
+            self.delete_confirm_focus = crate::ui::ConfirmFocus::No;
+        }
+    }
+
+    fn confirm_delete_selected_message(&mut self) {
+        self.show_delete_confirm = false;
+        self.delete_selected_message();
+    }
+
+    fn handle_delete_confirm_key(&mut self, key: KeyEvent) {
+        use crate::ui::ConfirmFocus;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.show_delete_confirm = false;
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('d') | KeyCode::Delete => {
+                self.confirm_delete_selected_message();
+            }
+            KeyCode::Enter => match self.delete_confirm_focus {
+                ConfirmFocus::Yes => self.confirm_delete_selected_message(),
+                ConfirmFocus::No => self.show_delete_confirm = false,
+            },
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                self.delete_confirm_focus = match self.delete_confirm_focus {
+                    ConfirmFocus::Yes => ConfirmFocus::No,
+                    ConfirmFocus::No => ConfirmFocus::Yes,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_delete_confirm_click(
+        &mut self,
+        col: u16,
+        row: u16,
+        width: u16,
+        height: u16,
+        phase: ClickPhase,
+    ) {
+        use crate::ui::ConfirmHit;
+        let area = Rect::new(0, 0, width, height);
+        let cb = self.delete_confirmation_box();
+        match cb.hit_test(col, row, area) {
+            ConfirmHit::Yes => {
+                if phase == ClickPhase::Press {
+                    self.delete_confirm_focus = crate::ui::ConfirmFocus::Yes;
+                    self.pressed_button = Some(PressedButton::DeleteMessageYes);
+                } else if self.pressed_button == Some(PressedButton::DeleteMessageYes) {
+                    self.confirm_delete_selected_message();
+                }
+            }
+            ConfirmHit::No => {
+                if phase == ClickPhase::Press {
+                    self.delete_confirm_focus = crate::ui::ConfirmFocus::No;
+                    self.pressed_button = Some(PressedButton::DeleteMessageNo);
+                } else if self.pressed_button == Some(PressedButton::DeleteMessageNo) {
+                    self.show_delete_confirm = false;
+                }
+            }
+            ConfirmHit::Outside => {
+                if phase == ClickPhase::Press {
+                    self.show_delete_confirm = false;
+                }
+            }
+            ConfirmHit::None => {}
+        }
+    }
+
     fn handle_quit_confirm_key(&mut self, key: KeyEvent) {
         use crate::ui::ConfirmFocus;
         match key.code {
@@ -5911,6 +6453,31 @@ impl App {
         }
     }
 
+    /// Move the file-dialog selection by a signed amount, clamped to
+    /// the list, and keep it visible. Used by PageUp/PageDown.
+    fn file_dialog_select_by(&mut self, delta: i64) {
+        if self.file_dialog_entries.is_empty() {
+            return;
+        }
+        let last = self.file_dialog_entries.len() as i64 - 1;
+        self.file_dialog_selection =
+            (self.file_dialog_selection as i64 + delta).clamp(0, last) as usize;
+        self.adjust_scroll();
+    }
+
+    /// Jump to the first or last file-dialog entry.
+    fn file_dialog_select_edge(&mut self, last: bool) {
+        if self.file_dialog_entries.is_empty() {
+            return;
+        }
+        self.file_dialog_selection = if last {
+            self.file_dialog_entries.len() - 1
+        } else {
+            0
+        };
+        self.adjust_scroll();
+    }
+
     fn handle_file_dialog_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
@@ -5941,6 +6508,26 @@ impl App {
             KeyCode::Down => {
                 if self.file_dialog_focus == FileDialogFocus::List {
                     self.file_dialog_select_next();
+                }
+            }
+            KeyCode::PageUp => {
+                if self.file_dialog_focus == FileDialogFocus::List {
+                    self.file_dialog_select_by(-(crate::ui::FILE_LIST_MAX_VISIBLE as i64));
+                }
+            }
+            KeyCode::PageDown => {
+                if self.file_dialog_focus == FileDialogFocus::List {
+                    self.file_dialog_select_by(crate::ui::FILE_LIST_MAX_VISIBLE as i64);
+                }
+            }
+            KeyCode::Home => {
+                if self.file_dialog_focus == FileDialogFocus::List {
+                    self.file_dialog_select_edge(false);
+                }
+            }
+            KeyCode::End => {
+                if self.file_dialog_focus == FileDialogFocus::List {
+                    self.file_dialog_select_edge(true);
                 }
             }
             KeyCode::Enter => match self.file_dialog_focus {
@@ -6585,6 +7172,11 @@ impl App {
             }),
             "workspace" => Some(self.slash_workspace(arg)),
             "lsp" => Some(self.slash_lsp(arg)),
+            "edit" => {
+                // Same as F4: toggle context edit mode.
+                self.toggle_edit_mode();
+                Some(String::new())
+            }
             "justify" => {
                 self.justify = !self.justify;
                 Some(
@@ -6640,6 +7232,7 @@ impl App {
             ("/session load <name>", "Load a session by name"),
             ("/workspace <dir>", "LSP workspace root (restarts rust-analyzer)"),
             ("/lsp [on|off|status]", "Show or control the rust-analyzer LSP server"),
+            ("/edit", "Edit/remove context messages (same as F4)"),
             ("/justify", "Toggle paragraph justification"),
             ("/status", "Show app status"),
             ("/usage", "Session token usage & cost estimate"),
@@ -7570,6 +8163,117 @@ mod usage_tests {
     }
 
     #[test]
+    fn maybe_auto_continue_resends_history_without_a_user_prompt() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before request headers");
+                request.extend_from_slice(&buf[..n]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            while request.len() < header_end + content_length {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before request body");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&request[header_end..header_end + content_length]).unwrap();
+            let response = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+            body
+        });
+
+        let mut app = test_app();
+        app.ollama_url = format!("http://{}", addr);
+        app.chat_mode = ChatMode::Chat;
+        app.cloud_models.push(CloudModel {
+            name: app.model_name.clone(),
+            api_url: format!("http://{}/v1/chat/completions", addr),
+            api_key: "test".to_string(),
+            api_model: "mistral-test".to_string(),
+            params: app.params.clone(),
+            pricing: crate::config::ModelPricing::default(),
+            reasoning_param: ReasoningParam::ReasoningEffort,
+            provider_api: CloudProvider::OpenAI,
+        });
+        assert!(app.params.apply_key("once reasoning_effort", "high"));
+        app.cloud_models[0].params = app.params.clone();
+        app.request_count = 3; // A later restart, not the session's first request.
+        app.max_retries = 0;
+        app.messages.push(ChatMessage::user("original request".to_string()));
+        app.messages
+            .push(ChatMessage::assistant("partial answer".to_string()));
+
+        assert!(app.maybe_auto_continue("Stream ended unexpectedly"));
+        assert_eq!(
+            app.messages
+                .iter()
+                .filter(|m| matches!(m, ChatMessage::User { .. }))
+                .count(),
+            1,
+            "a silent retry must not add a user message to the session"
+        );
+        let body = server.join().unwrap();
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([
+                {"role": "user", "content": "original request"},
+                {"role": "assistant", "content": "partial answer"}
+            ])
+        );
+        assert_eq!(
+            body["reasoning_effort"], "high",
+            "a silent restart must re-enable once reasoning_effort for Mistral"
+        );
+        assert!(body.get("think").is_none());
+
+        // Drain the background stream so the app does not auto-retry again.
+        for _ in 0..50 {
+            if !app.is_loading {
+                break;
+            }
+            app.check_responses();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!app.is_loading);
+        assert!(app.messages.iter().any(
+            |m| matches!(m, ChatMessage::Assistant { text, .. } if text == "ok")
+        ));
+    }
+
+    #[test]
     fn maybe_auto_continue_respects_configured_limit() {
         let mut app = test_app();
         app.max_auto_continues = 3;
@@ -8200,13 +8904,25 @@ async fn send_with_retry(
 /// `finish_reason="stop"` immediately after a transitional preamble —
 /// "All 3 tests pass. Let me run the full suite:" — with no `tool_calls`
 /// delta. The agentic loop only continues on tool calls, so the run
-/// stalled until the user typed "continue" by hand. When this returns
-/// true we send that "continue" automatically.
+/// stalled until the user prompted it again. When this returns true we
+/// resend the existing conversation without adding a user message.
 ///
-/// Right-edge signals, checked after trimming whitespace and trailing
-/// markdown emphasis/backticks:
-///   * `:` or `,` — the classic pre-tool preamble ending ("...regressed:")
-///   * an action phrase ("let me", "i'll", "going to", ...)
+/// Two independent signal families:
+///
+/// 1. **Right-edge punctuation/phrase** (the original rule) — the text
+///    literally ends mid-thought: `:` / `,`, or a trailing action phrase
+///    ("let me", "i'll", ...).
+///
+/// 2. **First-person future intent in the closing sentence** — the model
+///    *announces* the work it is about to do and then stops:
+///    "I'm upgrading the regression test to simulate a later restart."
+///    That is a grammatically complete sentence ending in a period, so
+///    rule 1 misses it, yet no tool call followed. Observed repeatedly
+///    with Kimi-K3, which yields the turn after stating its plan.
+///    Requires an intent verb ("upgrading", "adding", "running", ...)
+///    *and* the absence of any completion signal in that sentence
+///    ("tests pass", "done", "fixed", ...) — otherwise genuine summaries
+///    like "I fixed the bug and all 45 tests pass." would loop forever.
 fn needs_continuation(text: &str) -> bool {
     let t = text.trim_end();
     if t.is_empty() {
@@ -8217,7 +8933,11 @@ fn needs_continuation(text: &str) -> bool {
     if t.ends_with(':') || t.ends_with(',') {
         return true;
     }
-    let lower = t.to_lowercase();
+    // Cloud models emit the typographic apostrophe (U+2019, "I’ll") — the
+    // patterns below are written with ASCII `'`, so normalize first or every
+    // intent sentence silently fails to match.
+    let normalized = t.replace('’', "'").replace('\u{2018}', "'");
+    let lower = normalized.to_lowercase();
     const PHRASES: &[&str] = &[
         "let me",
         "let's",
@@ -8231,8 +8951,159 @@ fn needs_continuation(text: &str) -> bool {
         "checking",
         "i'm",
     ];
-    PHRASES.iter().any(|p| lower.ends_with(p))
+    if PHRASES.iter().any(|p| lower.ends_with(p)) {
+        return true;
+    }
+    closing_sentence_announces_work(&lower)
 }
+
+/// The last sentence of `lower` (already lowercased, trimmed) declares
+/// upcoming work rather than reporting a result.
+fn closing_sentence_announces_work(lower: &str) -> bool {
+    // Only look at the final sentence: an earlier "I'll fix X" followed by
+    // a real result must not re-trigger.
+    let sentence = last_sentence(lower);
+    if sentence.is_empty() {
+        return false;
+    }
+    // A sentence that reports a finished outcome is a result, not a plan.
+    if RESULT_SIGNALS.iter().any(|s| sentence.contains(s)) {
+        return false;
+    }
+    // Unambiguous future tense: "I'll run X", "Let me check Y".
+    if INTENT_OPENERS.iter().any(|o| sentence.contains(o)) {
+        return true;
+    }
+    // First-person progressive: "I'm <gerund> ..." — the gerund must be the
+    // first word, so "I'm seeing the output above" is not mistaken for a plan.
+    let rest = sentence
+        .strip_prefix("i'm ")
+        .or_else(|| sentence.strip_prefix("i am "));
+    match rest {
+        Some(rest) => PROGRESSIVE_VERBS.iter().any(|v| rest.starts_with(v)),
+        None => false,
+    }
+}
+
+/// Splits on sentence terminators and returns the last non-empty chunk.
+///
+/// `rsplit` (not `rfind`): a text ending in "." has its last terminator as
+/// the final character, so "everything after the last terminator" would be
+/// empty. Walking the chunks from the right and taking the first non-empty
+/// one yields the real closing sentence.
+fn last_sentence(lower: &str) -> &str {
+    lower
+        .rsplit(['.', '!', '?', '\n'])
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(lower)
+}
+
+/// Future-tense openers: unambiguously announce upcoming work.
+const INTENT_OPENERS: &[&str] = &[
+    "i'll ",
+    "i will ",
+    "i'd ",
+    "i would ",
+    "let me ",
+    "let's ",
+    "i'm going to ",
+    "i am going to ",
+    "now i'll",
+    "next i'll",
+    "then i'll",
+    "now i'm",
+    "next i'm",
+    "then i'm",
+];
+
+/// Gerunds that turn "I'm X" into a statement of work in progress.
+/// A false positive only costs one bounded silent retry; a false negative
+/// stalls the agentic run until the user types something.
+const PROGRESSIVE_VERBS: &[&str] = &[
+    "upgrading",
+    "adding",
+    "removing",
+    "running",
+    "extending",
+    "updating",
+    "checking",
+    "creating",
+    "writing",
+    "reading",
+    "looking",
+    "starting",
+    "applying",
+    "fixing",
+    "switching",
+    "moving",
+    "replacing",
+    "refactoring",
+    "cleaning",
+    "testing",
+    "verifying",
+    "reviewing",
+    "investigating",
+    "making",
+    "doing",
+    "going",
+    "trying",
+    "building",
+    "implementing",
+    "introducing",
+    "wiring",
+    "patching",
+    "bumping",
+    "renaming",
+    "splitting",
+    "merging",
+    "reverting",
+    "installing",
+    "debugging",
+];
+
+/// Completion signals: the sentence reports something that already
+/// happened, so it is a result rather than an announcement.
+///
+/// Only past-tense/completed forms count. "the completed result" describes
+/// something still to be produced, so "completed"/"complete" must not be
+/// bare substrings — they would block the very announcements we want.
+const RESULT_SIGNALS: &[&str] = &[
+    "tests pass",
+    "test pass",
+    "tests passed",
+    "all pass",
+    "build clean",
+    "compiles",
+    "compiled",
+    "succeeded",
+    "successful",
+    "is fixed",
+    "are fixed",
+    "bug is fixed",
+    "now works",
+    "it works",
+    "is done",
+    "are done",
+    "was done",
+    "finished",
+    "is complete",
+    "are complete",
+    "here is",
+    "here's",
+    "summary above",
+    "as shown",
+    "confirmed",
+    "verified",
+    "validated",
+    "in place",
+    "applied",
+    "saved",
+    "written",
+    "no errors",
+    "no failures",
+    "zero failures",
+];
 
 #[cfg(test)]
 mod continuation_tests {
@@ -8277,6 +9148,103 @@ mod continuation_tests {
         assert!(!needs_continuation(""));
         assert!(!needs_continuation("   \n "));
         assert!(!needs_continuation("```rust\nfn main() {}\n```"));
+    }
+
+    #[test]
+    fn intent_announcements_in_a_closing_sentence_need_continuation() {
+        // The exact Kimi-K3 stalls from rustama-18ed1057e51a2656.log: a
+        // grammatically complete sentence ending in a period that only
+        // *describes* the next step, followed by finish_reason=stop and
+        // no tool call. The user had to type "go for it!" each time.
+        assert!(needs_continuation(
+            "The restart now explicitly bypasses the session's “already sent once” state. I'm upgrading the regression test to simulate a later Mistral restart and assert that the outgoing body includes `think: \"high\"` again."
+        ));
+        assert!(needs_continuation(
+            "I'll make the new silent auto-restart path count as a fresh request for `once` parameters, while leaving normal follow-ups and tool rounds unchanged."
+        ));
+        assert!(needs_continuation(
+            "I'll introduce a separate “restart request” flag through the existing sender, so silent retries explicitly re-enable one-shot parameters."
+        ));
+        assert!(needs_continuation(
+            "Compilation caught the change in the wrong sender. I'll keep tool rounds unchanged and apply the restart flag in `send_to_ollama_async_with`, where `override_prompt` is available."
+        ));
+        assert!(needs_continuation(
+            "The restart regression now passes. I'll add a cloud-protocol assertion for Mistral's `reasoning_effort` field, update the docs, then run the final build and full suite."
+        ));
+        assert!(needs_continuation(
+            "The mock now exercises Mistral's OpenAI-compatible protocol. I'm running it before the final full validation."
+        ));
+        assert!(needs_continuation(
+            "Validation is green. I'm doing one final diff review to ensure the fix affects only silent auto-restarts."
+        ));
+        assert!(needs_continuation(
+            "The final diff looks correct. I'm removing an unused dual-protocol branch from the mock test."
+        ));
+        // "Now/Next/Then I'll" — a plan pivot at the very end.
+        assert!(needs_continuation("Build clean. Now I'll run the full suite."));
+    }
+
+    #[test]
+    fn curly_apostrophes_from_real_model_output_match() {
+        // Regression: Kimi emits the typographic apostrophe (U+2019, "I’ll"),
+        // while the patterns are written with ASCII `'`. Without normalizing,
+        // every intent sentence silently failed to match and the stalls
+        // slipped through — the harness against the real session log caught it.
+        assert!(needs_continuation(
+            "The restart now explicitly bypasses the session’s “already sent once” state. I’m upgrading the regression test to simulate a later Mistral restart and assert that the outgoing body includes `think: \"high\"` again."
+        ));
+        assert!(needs_continuation(
+            "I’ll make the new silent auto-restart path count as a fresh request for `once` parameters, while leaving normal follow-ups and tool rounds unchanged."
+        ));
+        assert!(needs_continuation(
+            "The `once` check is currently tied only to `request_count == 0`. I’ll introduce a separate “restart request” flag through the existing sender."
+        ));
+        assert!(needs_continuation(
+            "Validation is green. I’m doing one final diff review to ensure the fix affects only silent auto-restarts."
+        ));
+    }
+
+    #[test]
+    fn results_that_merely_mention_intent_do_not_continue() {
+        // A real result whose closing sentence also names the action:
+        // the completion signal must win, or these would loop forever.
+        assert!(!needs_continuation(
+            "I'm adding the guard clause and all 45 tests pass."
+        ));
+        assert!(!needs_continuation("The build is clean and all 45 tests pass."));
+        assert!(!needs_continuation(
+            "I fixed the off-by-one and the diff is in place."
+        ));
+        // A completion report must not be re-triggered by the tightened
+        // result signals.
+        assert!(!needs_continuation("All 274 tests pass, 0 failed."));
+        assert!(!needs_continuation(
+            "The edit is applied and the file is saved."
+        ));
+        assert!(!needs_continuation("The refactor is done and the build is clean."));
+        assert!(!needs_continuation(
+            "Implemented both restart fixes. **274 tests passed, 0 failed, 3 ignored**."
+        ));
+        // Earlier intent + later result: only the closing sentence counts.
+        assert!(!needs_continuation(
+            "I'll start by reading the parser. The bug is fixed and all tests pass."
+        ));
+        assert!(!needs_continuation("Let me check X. Done — summary above."));
+    }
+
+    #[test]
+    fn last_sentence_splits_on_terminators() {
+        use super::last_sentence;
+        assert_eq!(last_sentence("one two. three four"), "three four");
+        assert_eq!(last_sentence("a! b? c"), "c");
+        assert_eq!(last_sentence("line one\nline two"), "line two");
+        assert_eq!(last_sentence("no terminator"), "no terminator");
+        assert_eq!(last_sentence(""), "");
+        // Regression: `rfind` returned everything AFTER the final ".",
+        // which is empty for a text ending in a period — the real closing
+        // sentence was never inspected, so every Kimi stall slipped through.
+        assert_eq!(last_sentence("state. i'm upgrading the test again."), "i'm upgrading the test again");
+        assert_eq!(last_sentence("a. b."), "b");
     }
 }
 
@@ -10587,6 +11555,53 @@ mod file_dialog_tests {
     }
 
     #[test]
+    fn home_end_and_page_keys_navigate_load_list() {
+        let mut app = app_with_entries(30);
+        let press = |app: &mut App, code| {
+            app.handle_global_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.file_dialog_selection, 29);
+        assert_eq!(app.file_dialog_scroll, 18, "last 12 entries visible");
+
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.file_dialog_selection, 17);
+        assert_eq!(app.file_dialog_scroll, 17, "selection returns to viewport top");
+
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.file_dialog_selection, 0);
+        assert_eq!(app.file_dialog_scroll, 0);
+
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.file_dialog_selection, 12);
+        assert_eq!(app.file_dialog_scroll, 1);
+
+        // Repeated paging clamps at the final entry, never past it.
+        for _ in 0..5 {
+            press(&mut app, KeyCode::PageDown);
+        }
+        assert_eq!(app.file_dialog_selection, 29);
+        assert_eq!(app.file_dialog_scroll, 18);
+        for _ in 0..5 {
+            press(&mut app, KeyCode::PageUp);
+        }
+        assert_eq!(app.file_dialog_selection, 0);
+        assert_eq!(app.file_dialog_scroll, 0);
+    }
+
+    #[test]
+    fn load_list_navigation_keys_empty_list_is_noop() {
+        let mut app = app_with_entries(0);
+        for code in [KeyCode::Home, KeyCode::End, KeyCode::PageUp, KeyCode::PageDown] {
+            app.handle_global_key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(app.file_dialog_selection, 0);
+            assert_eq!(app.file_dialog_scroll, 0);
+            assert!(app.show_file_dialog);
+        }
+    }
+
+    #[test]
     fn mouse_wheel_ignored_when_dialog_closed() {
         let mut app = app_with_entries(5);
         app.show_file_dialog = false;
@@ -11388,5 +12403,221 @@ mod slash_model_tests {
         assert_eq!(app.model_name, "qwen3:8b");
         assert!(out.contains("Model set to: qwen3:8b"), "out: {out}");
         assert!(!app.show_model_dialog || app.model_name == "qwen3:8b");
+    }
+}
+
+#[cfg(test)]
+mod edit_mode_tests {
+    use super::{App, ChatMessage};
+    use crate::config::Config;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn test_app() -> App {
+        let cfg = Config {
+            logging: false,
+            logfile: std::env::temp_dir()
+                .join(format!("rustama-edit-test-{}.log", std::process::id()))
+                .to_string_lossy()
+                .to_string(),
+            ..Config::default()
+        };
+        let mut app = App::new(cfg);
+        app.session_dir =
+            std::env::temp_dir().join(format!("rustama-edit-test-{}", std::process::id()));
+        app
+    }
+
+    fn app_with_history() -> App {
+        let mut app = test_app();
+        app.messages = vec![
+            ChatMessage::user("hello".to_string()),
+            ChatMessage::assistant("hi there".to_string()),
+            ChatMessage::tool_call("bash".to_string(), "{}".to_string(), Some("call_bash".to_string())),
+            ChatMessage::tool_result("bash".to_string(), "ok".to_string(), Some("call_bash".to_string())),
+            ChatMessage::user("bye".to_string()),
+        ];
+        app
+    }
+
+    #[test]
+    fn f4_toggles_edit_mode() {
+        let mut app = test_app();
+        assert!(!app.edit_mode);
+        app.handle_global_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert!(app.edit_mode);
+        // Cursor starts on the last message.
+        assert_eq!(app.edit_selection, app.messages.len() - 1);
+        app.handle_global_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert!(!app.edit_mode);
+    }
+
+    #[test]
+    fn edit_mode_refused_while_loading() {
+        let mut app = test_app();
+        app.is_loading = true;
+        app.toggle_edit_mode();
+        assert!(!app.edit_mode);
+        assert!(app.status_message.contains("Stop the request"));
+    }
+
+    #[test]
+    fn delete_removes_selected_message() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 0;
+        let before = app.messages.len();
+        app.delete_selected_message();
+        assert_eq!(app.messages.len(), before - 1);
+        // The "hello" user message is gone.
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatMessage::User { text, .. } if text == "hello")));
+    }
+
+    #[test]
+    fn deleting_tool_call_removes_its_result_pair() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 2; // the ToolCall
+        let before = app.messages.len();
+        app.delete_selected_message();
+        // Both the call and its result are removed (no orphaned tool id).
+        assert_eq!(app.messages.len(), before - 2);
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatMessage::ToolCall { .. })));
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatMessage::ToolResult { .. })));
+        assert!(app.status_message.contains("pair"));
+    }
+
+    #[test]
+    fn deleting_tool_result_removes_its_call_pair() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 3; // the ToolResult
+        let before = app.messages.len();
+        app.delete_selected_message();
+        assert_eq!(app.messages.len(), before - 2);
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatMessage::ToolCall { .. })));
+    }
+
+    #[test]
+    fn n_and_p_select_messages_and_clamp_to_bounds() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        assert_eq!(app.status_message, "Editing context");
+        app.edit_selection = 0;
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(app.edit_selection, 0);
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.edit_selection, 1);
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(app.edit_selection, 0);
+        for _ in 0..100 {
+            app.handle_global_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        }
+        assert_eq!(app.edit_selection, app.messages.len() - 1);
+    }
+
+    #[test]
+    fn begin_and_commit_message_edit_updates_text() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 0;
+        app.begin_message_edit();
+        assert!(app.editing_message);
+        assert_eq!(app.textarea.lines().join("\n"), "hello");
+        // Replace the text and commit.
+        app.textarea = ratatui_textarea::TextArea::default();
+        app.textarea.insert_str("edited");
+        app.commit_message_edit();
+        assert!(!app.editing_message);
+        assert!(matches!(&app.messages[0], ChatMessage::User { text, .. } if text == "edited"));
+        assert!(app.textarea.lines().join("").is_empty());
+    }
+
+    #[test]
+    fn cancel_message_edit_leaves_text_untouched() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 0;
+        app.begin_message_edit();
+        app.textarea.insert_str("XXX");
+        app.cancel_message_edit();
+        assert!(!app.editing_message);
+        assert!(matches!(&app.messages[0], ChatMessage::User { text, .. } if text == "hello"));
+    }
+
+    #[test]
+    fn edit_mode_enter_commits_instead_of_sending() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 0;
+        app.begin_message_edit();
+        app.textarea.insert_str(" world");
+        // Enter routes to commit_message_edit, not send_to_ollama.
+        app.handle_global_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.editing_message);
+        assert!(matches!(&app.messages[0], ChatMessage::User { text, .. } if text == "hello world"));
+        assert!(!app.is_loading, "no request fired");
+    }
+
+    #[test]
+    fn esc_in_editor_cancels_not_exits_edit_mode() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.begin_message_edit();
+        app.handle_global_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.editing_message);
+        assert!(app.edit_mode, "still in edit mode after cancelling the editor");
+        // Second Esc leaves edit mode.
+        app.handle_global_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.edit_mode);
+    }
+
+    #[test]
+    fn edit_tool_call_arguments_roundtrip() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 2; // ToolCall
+        app.begin_message_edit();
+        assert_eq!(app.textarea.lines().join("\n"), "{}");
+        app.textarea = ratatui_textarea::TextArea::default();
+        app.textarea.insert_str("{\"path\":\"/tmp\"}");
+        app.commit_message_edit();
+        assert!(matches!(&app.messages[2], ChatMessage::ToolCall { arguments, .. } if arguments == "{\"path\":\"/tmp\"}"));
+    }
+
+    #[test]
+    fn delete_key_removes_message_via_keyboard_after_confirmation() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 4; // "bye"
+        app.handle_global_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(app.show_delete_confirm);
+        assert!(app.messages.iter().any(|m| matches!(m, ChatMessage::User { text, .. } if text == "bye")));
+        // The safe default is Cancel; Y explicitly confirms removal.
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!app.show_delete_confirm);
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatMessage::User { text, .. } if text == "bye")));
+    }
+
+    #[test]
+    fn delete_confirmation_defaults_to_cancel() {
+        let mut app = app_with_history();
+        app.toggle_edit_mode();
+        app.edit_selection = 0;
+        let before = app.messages.len();
+        app.handle_global_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(app.show_delete_confirm);
+        app.handle_global_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.show_delete_confirm);
+        assert_eq!(app.messages.len(), before);
+        assert_eq!(app.edit_selection, 0);
+    }
+
+    #[test]
+    fn slash_edit_toggles_edit_mode() {
+        let mut app = app_with_history();
+        let _ = app.handle_slash_command("/edit");
+        assert!(app.edit_mode);
+        let _ = app.handle_slash_command("/edit");
+        assert!(!app.edit_mode);
     }
 }

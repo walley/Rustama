@@ -35,7 +35,7 @@ pub struct Config {
     pub system_prompt_assistant_file: Option<String>,
     pub proxy: Option<String>,
     pub max_tool_rounds: usize,
-    /// Automatic "continue" nudges allowed per user turn; 0 disables them.
+    /// Automatic silent continuation requests per user turn; 0 disables them.
     pub max_auto_continues: u32,
     pub max_retries: u32,
     pub terminal_width_pct: u16,
@@ -658,7 +658,7 @@ impl Config {
              # proxy = http://proxy:8080\n\n\
              # Max agentic tool rounds per request (default: 100)\n\
              max_tool_rounds = {}\n\n\
-             # Max automatic continue nudges per user turn (0 disables, default: 10)\n\
+             # Max automatic silent continuation requests per user turn (0 disables, default: 10)\n\
              max_auto_continues = {}\n\n\
              # Max API retries on 429/rate-limit errors (1-50, default: 10)\n\
              max_retries = {}\n\n\

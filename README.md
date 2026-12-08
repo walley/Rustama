@@ -94,7 +94,7 @@ system_prompt = You are a coding assistant with access to tools.
 # Max agentic tool rounds per request (default: 100)
 max_tool_rounds = 100
 
-# Max automatic "continue" nudges per user turn (0 disables, default: 10)
+# Max automatic silent continuation requests per user turn (0 disables, default: 10)
 max_auto_continues = 10
 
 # Max API retries on 429/rate-limit errors (1–50, default: 10)
@@ -137,7 +137,7 @@ lsp_auto_diagnostics = true
 | `system_prompt` | string | (coding assistant prompt) | System prompt sent with every conversation |
 | `proxy` | string | _(none)_ | HTTP proxy URL; set to `off`, `none`, or `false` to disable |
 | `max_tool_rounds` | integer | `100` | Maximum agentic tool call rounds per request |
-| `max_auto_continues` | integer | `10` | Maximum automatic `continue` nudges per user turn (`0` disables) |
+| `max_auto_continues` | integer | `10` | Maximum automatic silent continuation requests per user turn (`0` disables) |
 | `max_retries` | integer | `10` | Maximum API retries on rate-limit errors (1–50) |
 | `terminal_width_pct` | integer | `40` | Percentage of terminal width for the output panel (20–80) |
 | `justify` | bool | `false` | Justify text paragraphs in the output pane |
@@ -182,7 +182,7 @@ max_output_tokens = 8192
 | `frequency_penalty` | float | `0.0` | Frequency penalty (−2.0–2.0) |
 | `presence_penalty` | float | `0.0` | Presence penalty (−2.0–2.0) |
 | `max_output_tokens` | integer | _(provider default)_ | Max output tokens; `off`/`none` to unset |
-| `reasoning_effort` | string | _(unset)_ | `low`, `medium`, `high`, or `on`/`off` to toggle thinking. Put a Cisco-style prefix in front of the parameter to control when it is sent: `no reasoning_effort` (never send it) or `once reasoning_effort = high` (only on the session's first request) |
+| `reasoning_effort` | string | _(unset)_ | `low`, `medium`, `high`, or `on`/`off` to toggle thinking. Put a Cisco-style prefix in front of the parameter to control when it is sent: `no reasoning_effort` (never send it) or `once reasoning_effort = high` (on the session's first request and each silent auto-restart) |
 | `tool_choice` | string | `auto` | Cloud only: `auto`, `none`, or `required` |
 | `seed` | integer | _(unset)_ | Sampling seed; `off`/`none` to unset |
 
@@ -228,7 +228,7 @@ reasoning_effort = high
 | `api_model` | no | section name | Actual model name sent to the API |
 | `max_output_tokens` | no | `16384` | Maximum output tokens per response |
 | `tool_choice` | no | `auto` | How tools are selected: `auto`, `none`, or `required` (cloud only) |
-| `reasoning_effort` | no | `high` | Reasoning level: `low`, `medium`, or `high` (cloud only). Prefix in front of the key with `no` (never send) or `once` (first request only) — e.g. `once reasoning_effort = high` for Mistral Large on NVIDIA NIM, which rejects `reasoning_effort` on follow-up requests |
+| `reasoning_effort` | no | `high` | Reasoning level: `low`, `medium`, or `high` (cloud only). Prefix in front of the key with `no` (never send) or `once` (first request and silent auto-restarts only) — e.g. `once reasoning_effort = high` for Mistral Large on NVIDIA NIM, which rejects `reasoning_effort` on ordinary follow-up requests |
 | _(any other model parameter key)_ | no | `[default]` section | Per-model overrides (temperature, penalties, seed, …) |
 
 Cloud models appear in the model picker alongside local Ollama models. Use `/model` or `/list` to browse and switch between them.

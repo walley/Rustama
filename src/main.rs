@@ -21,7 +21,10 @@ mod primary_selection;
 mod spinners;
 mod tools;
 mod ui;
-use app::{App, ChatMessage, Focus, InputMode, LspDialogFocus, ModelDialogFocus, SaveDialogFocus, SettingsFocus};
+use app::{
+    App, ChatMessage, EditMarker, EditMarkerHit, Focus, InputMode, LspDialogFocus,
+    ModelDialogFocus, SaveDialogFocus, SettingsFocus,
+};
 use config::Config;
 use markdown::render_markdown;
 use ui::{Button, CODE_BLOCK_BG, ConfirmationBox, FileActionDialog, MC_GREEN, Theme, dialog_block};
@@ -300,6 +303,23 @@ fn ui(f: &mut Frame, app: &mut App) {
         cb.render(f, area, app.quit_confirm_focus, pressed, &app.theme);
     }
 
+    if app.show_delete_confirm {
+        let cb = app.delete_confirmation_box();
+        let pressed = match (
+            app.pressed_button,
+            cb.hit_test(app.mouse_pos.0, app.mouse_pos.1, area),
+        ) {
+            (Some(app::PressedButton::DeleteMessageYes), ui::ConfirmHit::Yes) => {
+                Some(ui::ConfirmFocus::Yes)
+            }
+            (Some(app::PressedButton::DeleteMessageNo), ui::ConfirmHit::No) => {
+                Some(ui::ConfirmFocus::No)
+            }
+            _ => None,
+        };
+        cb.render(f, area, app.delete_confirm_focus, pressed, &app.theme);
+    }
+
     if app.show_model_dialog {
         render_model_dialog(f, app, area);
     }
@@ -397,6 +417,40 @@ fn tool_result_renders_full(name: &str) -> bool {
     }
 }
 
+/// Build a message's first line for edit mode and return the display
+/// widths of its two marker spans. Those same widths are used to build
+/// the screen-space hit map after the paragraph's final scroll is known.
+fn decorate_edit_marker_line(
+    line: Line<'static>,
+    selected: bool,
+    theme: &Theme,
+) -> (Line<'static>, u16, u16) {
+    let marker_style = {
+        let base = Style::default()
+            .fg(Color::Black)
+            .bg(theme.dialog_focus_bg)
+            .add_modifier(Modifier::BOLD);
+        if selected {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base
+        }
+    };
+    let edit = "[\u{270E}]"; // ✎ pencil
+    let del = "[\u{2716}]"; // ✖ cross
+    let edit_width = edit.chars().count() as u16;
+    let delete_width = del.chars().count() as u16;
+    let spans = vec![
+        Span::styled(edit.to_string(), marker_style),
+        Span::raw("  "),
+        Span::styled(del.to_string(), marker_style),
+        Span::raw(" "),
+    ];
+    let mut spans = spans;
+    spans.extend(line.spans);
+    (Line::from(spans), edit_width, delete_width)
+}
+
 fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
     let streaming_len = if app.is_loading {
         app.streaming_text.len()
@@ -410,14 +464,21 @@ fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let output_width = area.width.saturating_sub(4) as usize;
 
-    let history_changed =
-        app.messages.len() != app.cached_msg_count || app.cached_width as usize != output_width;
+    let history_changed = app.messages.len() != app.cached_msg_count
+        || app.history_revision != app.cached_history_revision
+        || app.cached_width as usize != output_width
+        || app.cached_edit_mode != app.edit_mode
+        || (app.edit_mode && app.cached_edit_selection != app.edit_selection);
     let streaming_changed = app.is_loading
         && (streaming_len != app.cached_streaming_len
             || streaming_thinking_len != app.cached_streaming_thinking_len);
 
     if history_changed {
         let mut hist: Vec<Line<'static>> = Vec::new();
+        // Message index → index of its first line in `hist` (before
+        // wrapping). Used by edit mode to place the [✎]/[✖] markers
+        // and to map clicks back to messages.
+        let mut msg_first_lines: Vec<usize> = Vec::with_capacity(app.messages.len());
         let mut tool_call_num: usize = 0;
         // tool_call_id → "#N TOOL CALL" number, so results pair with
         // their call even when a round pushes results out of order.
@@ -427,6 +488,7 @@ fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
         let mut result_num: usize = 0;
 
         for msg in &app.messages {
+            msg_first_lines.push(hist.len());
             match msg {
                 ChatMessage::User { text, ts } => {
                     for (i, line) in text.lines().enumerate() {
@@ -693,8 +755,27 @@ fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
             }
         }
 
+        // In edit mode prepend the [✎] [✖] markers to each message's
+        // first line, so wrapping accounts for them and the hit-test
+        // columns match what is drawn. Markers are styled by which
+        // message is selected.
+        let mut edit_marker_widths = (0, 0);
+        if app.edit_mode {
+            for (i, &first) in msg_first_lines.iter().enumerate() {
+                if let Some(line) = hist.get_mut(first) {
+                    let selected = i == app.edit_selection;
+                    let (decorated, edit_w, delete_w) =
+                        decorate_edit_marker_line(line.clone(), selected, &app.theme);
+                    *line = decorated;
+                    edit_marker_widths = (edit_w, delete_w);
+                }
+            }
+        }
         app.cached_output = hist;
         app.cached_msg_count = app.messages.len();
+        app.cached_history_revision = app.history_revision;
+        app.cached_msg_lines = msg_first_lines;
+        app.cached_edit_marker_widths = edit_marker_widths;
         app.cached_width = area.width;
     }
 
@@ -728,20 +809,61 @@ fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
         app.cached_streaming_len = streaming_len;
         app.cached_streaming_thinking_len = streaming_thinking_len;
         app.cached_wrapped = wrap_and_justify_lines(&lines, output_width, app.justify);
+        app.cached_edit_mode = app.edit_mode;
+        app.cached_edit_selection = app.edit_selection;
     }
 
     let lines = &app.cached_wrapped;
 
     let total_lines = lines.len() as u16;
     let visible_height = area.height.saturating_sub(2);
+    app.output_height = visible_height.max(1);
+    app.output_origin = (area.x, area.y);
     let max_scroll = total_lines.saturating_sub(visible_height);
-    if app.auto_scroll {
+    if app.edit_enter_at_end {
+        app.edit_enter_at_end = false;
+        app.scroll_offset = max_scroll;
+        app.auto_scroll = false;
+    } else if app.auto_scroll {
         app.scroll_offset = max_scroll;
     } else {
         let scroll = app.scroll_offset.min(max_scroll);
         app.scroll_offset = scroll;
     }
     let scroll = app.scroll_offset;
+
+    // The hit map is derived from the final rendered viewport: panel
+    // origin + border + final scroll. This is the single source of
+    // truth for mouse clicks; no independent column arithmetic.
+    app.edit_marker_hits.clear();
+    if app.edit_mode {
+        let (edit_w, delete_w) = app.cached_edit_marker_widths;
+        for (msg, &first) in app.cached_msg_lines.iter().enumerate() {
+            if first < scroll as usize {
+                continue;
+            }
+            let screen_row = first - scroll as usize;
+            if screen_row >= visible_height as usize {
+                continue;
+            }
+            let x = area.x + 1;
+            let y = area.y + 1 + screen_row as u16;
+            app.edit_marker_hits.push(EditMarkerHit {
+                msg,
+                marker: EditMarker::Edit,
+                x,
+                y,
+                width: edit_w,
+            });
+            app.edit_marker_hits.push(EditMarkerHit {
+                msg,
+                marker: EditMarker::Delete,
+                x: x + edit_w + 2,
+                y,
+                width: delete_w,
+            });
+        }
+    }
 
     let selected_lines: Vec<Line<'static>>;
     let render_lines: &[Line<'static>] =
@@ -845,21 +967,27 @@ fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_input(f: &mut Frame, app: &App, area: Rect) {
-    let (title, border_style) = match (&app.input_mode, &app.focus) {
-        (InputMode::Input, Focus::Input) => {
-            (" Input ".to_string(), Style::default().fg(Color::Green))
+    let (title, border_style) = if app.editing_message {
+        // The ✎ editor owns the input box: editing a context message,
+        // not composing a new prompt.
+        (
+            format!(" Editing message #{} (Enter:Apply Esc:Cancel) ", app.edit_selection + 1),
+            Style::default().fg(MC_GREEN),
+        )
+    } else {
+        match (&app.input_mode, &app.focus) {
+            (InputMode::Input, Focus::Input) => {
+                (" Input ".to_string(), Style::default().fg(Color::Green))
+            }
+            (_, Focus::Input) => (
+                " Input (i or Enter to type) ".to_string(),
+                Style::default().fg(Color::Yellow),
+            ),
+            _ => (
+                " Input (i or Enter to type) ".to_string(),
+                Style::default().fg(Color::DarkGray),
+            ),
         }
-        (_, Focus::Input) => (
-            " Input (i or Enter to type) ".to_string(),
-            Style::default().fg(Color::Yellow),
-        ),
-        _ => (
-            " Input (i or Enter to type) ".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ),
-
-
-
     };
 
     let block = Block::default()
@@ -1114,6 +1242,24 @@ fn render_hintbar(f: &mut Frame, app: &App, area: Rect) {
 
     let stop_hint = if app.is_loading { "  F7:Stop" } else { "" };
 
+    // Edit mode has its own hint line — the normal focus/send hints
+    // don't apply while selecting or editing context messages.
+    if app.edit_mode {
+        let text = if app.editing_message {
+            " [EDIT MSG]  Enter:Apply  Esc:Cancel  Alt+Enter:Newline".to_string()
+        } else {
+            " [EDIT]  N/P:Select  Arrows/PgUp/PgDn:Scroll  Enter/\u{270E}:Edit  Del/\u{2716}:Remove  F4/Esc:Done"
+                .to_string()
+        };
+        let hintbar = Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default().fg(Color::Black).bg(MC_GREEN),
+        )))
+        .style(Style::default().bg(MC_GREEN));
+        f.render_widget(hintbar, area);
+        return;
+    }
+
     let text = match app.input_mode {
         InputMode::Normal => format!(
             " F5:Workflow  F9:Menu  F10:Quit  Ctrl+S:Save  Mouse:Scroll{}{}{}{}",
@@ -1181,16 +1327,17 @@ pub(crate) fn keybar_labels_for(app: &App) -> [(&'static str, &'static str); 10]
     } else {
         "Term"
     };
+    let f4_label = if app.edit_mode { "Done" } else { "Edit" };
     if app.focus == Focus::Terminal {
         keybar_labels(
-            "Help", " ", " ", " ", " ", "Workflow", "Stop", f8_label, "PullDn", "Exit",
+            "Help", " ", " ", f4_label, " ", "Workflow", "Stop", f8_label, "PullDn", "Exit",
         )
     } else {
         keybar_labels(
             "Help",
             "Menu",
             " ",
-            " ",
+            f4_label,
             " ",
             "Workflow",
             "Stop",
@@ -3210,5 +3357,419 @@ mod about_logo_tests {
             top_row,
             logo_row
         );
+    }
+}
+
+#[cfg(test)]
+mod edit_mode_render_tests {
+    use super::render_output;
+    use crate::app::{App, ChatMessage};
+    use crate::config::Config;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn test_app() -> App {
+        App::new(Config {
+            logging: false,
+            logfile: std::env::temp_dir()
+                .join(format!("rustama-editrender-{}.log", std::process::id()))
+                .to_string_lossy()
+                .to_string(),
+            ..Config::default()
+        })
+    }
+
+    fn render_view(app: &mut App) -> String {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_output(f, app, area);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn markers_appear_only_in_edit_mode() {
+        let mut app = test_app();
+        app.messages = vec![
+            ChatMessage::user("hello".to_string()),
+            ChatMessage::assistant("world".to_string()),
+        ];
+        // Off: no markers.
+        let view = render_view(&mut app);
+        assert!(!view.contains("\u{270E}"), "pencil without edit mode:\n{}", view);
+        assert!(!view.contains("\u{2716}"), "cross without edit mode:\n{}", view);
+
+        // On: both markers beside every message.
+        app.edit_mode = true;
+        let view = render_view(&mut app);
+        assert!(view.contains("\u{270E}"), "pencil missing in edit mode:\n{}", view);
+        assert!(view.contains("\u{2716}"), "cross missing in edit mode:\n{}", view);
+    }
+
+    #[test]
+    fn markers_render_for_tool_calls_and_results() {
+        let mut app = test_app();
+        app.messages = vec![
+            ChatMessage::tool_call("bash".to_string(), "{}".to_string(), Some("c1".to_string())),
+            ChatMessage::tool_result("bash".to_string(), "done".to_string(), Some("c1".to_string())),
+        ];
+        app.edit_mode = true;
+        let view = render_view(&mut app);
+        // Two messages → two pencils and two crosses.
+        assert_eq!(view.matches("\u{270E}").count(), 2, "view:\n{}", view);
+        assert_eq!(view.matches("\u{2716}").count(), 2, "view:\n{}", view);
+    }
+
+    #[test]
+    fn marker_hit_regions_match_rendered_cells_and_panel_origin() {
+        // The hit rectangles must cover exactly the cells where the
+        // renderer drew the markers, including a non-zero panel origin.
+        use crate::app::EditMarker;
+        let mut app = test_app();
+        app.messages = vec![ChatMessage::user("hello".to_string())];
+        app.edit_mode = true;
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let area = ratatui::layout::Rect::new(7, 3, 60, 15);
+                render_output(f, &mut app, area);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        assert_eq!(app.edit_marker_hits.len(), 2);
+        for hit in &app.edit_marker_hits {
+            assert_eq!(buf[(hit.x, hit.y)].symbol(), "[");
+            let expected = match hit.marker {
+                EditMarker::Edit => "\u{270E}",
+                EditMarker::Delete => "\u{2716}",
+            };
+            assert_eq!(buf[(hit.x + 1, hit.y)].symbol(), expected);
+            assert_eq!(buf[(hit.x + 2, hit.y)].symbol(), "]");
+            assert!(hit.x >= 8, "panel origin was ignored: {hit:?}");
+            assert!(hit.y >= 4, "panel origin was ignored: {hit:?}");
+        }
+        // Clicking the exact recorded cross region must hit message 0.
+        let cross = app
+            .edit_marker_hits
+            .iter()
+            .find(|h| h.marker == EditMarker::Delete)
+            .copied()
+            .unwrap();
+        app.handle_click(cross.x + 1, cross.y, 80, 20);
+        assert!(app.show_delete_confirm);
+    }
+
+    #[test]
+    fn f4_stays_at_real_end_after_marker_rerender() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.hintbar = false;
+        app.messages = (0..40)
+            .map(|i| ChatMessage::user(format!("message {i} with enough words to wrap around the output panel")))
+            .collect();
+        let backend = TestBackend::new(45, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        // Start somewhere else, as happens after browsing history.
+        app.auto_scroll = false;
+        app.scroll_offset = 3;
+        app.handle_global_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        let max_scroll = app.cached_wrapped.len().saturating_sub(app.output_height as usize);
+        assert_eq!(app.scroll_offset as usize, max_scroll, "F4 did not stay at end");
+        assert_eq!(app.edit_selection, app.messages.len() - 1);
+        let buf = terminal.backend().buffer().clone();
+        let view: String = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(view.contains("around the output panel"), "end of last message not visible:\n{view}");
+    }
+
+    #[test]
+    fn f4_with_long_last_message_stays_at_end_and_np_reveals_its_marker() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.hintbar = false;
+        app.messages = vec![
+            ChatMessage::user("start".to_string()),
+            ChatMessage::assistant((0..100).map(|i| format!("line {i}\n")).collect()),
+        ];
+        let backend = TestBackend::new(70, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        app.handle_global_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        let max_scroll = app.cached_wrapped.len().saturating_sub(app.output_height as usize);
+        assert_eq!(app.scroll_offset as usize, max_scroll);
+        assert_eq!(app.edit_selection, 1);
+
+        // N at the last message is also a way to intentionally reveal
+        // its marker without changing the selection.
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        assert!(app.edit_marker_hits.iter().any(|h| h.msg == 1));
+        assert!(app.scroll_offset < max_scroll as u16);
+    }
+
+    #[test]
+    fn click_message_after_delete_and_scroll_uses_current_output_origin() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.hintbar = false;
+        app.messages = (0..12)
+            .map(|i| ChatMessage::user(format!("message-{i}")))
+            .collect();
+        app.edit_mode = true;
+        let backend = TestBackend::new(70, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+
+        // Delete a message, scroll elsewhere, and click the body of a
+        // visible message (not a marker). Selection must be based on
+        // the new cache, new scroll, and actual output origin.
+        app.edit_selection = 2;
+        app.delete_selected_message();
+        app.home();
+        for _ in 0..3 {
+            app.handle_global_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        let clicked_line = app.scroll_offset as usize + 1;
+        let expected = app.message_for_wrapped_line(clicked_line).unwrap();
+        let row = app.output_origin.1 + 1 + 1;
+        app.handle_click(25, row, 70, 12);
+        assert_eq!(app.edit_selection, expected);
+        assert_eq!(app.message_at_row(row), Some(expected));
+        assert!(!app.show_delete_confirm, "body click opened deletion dialog");
+        assert!(!app.editing_message, "body click opened editor");
+    }
+
+    #[test]
+    fn edit_mode_down_and_end_reach_real_conversation_end() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.messages = vec![
+            ChatMessage::user("start".to_string()),
+            ChatMessage::assistant(
+                (1..=80)
+                    .map(|i| format!("final line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        ];
+        app.edit_mode = true;
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_output(f, &mut app, f.area()))
+            .unwrap();
+        app.edit_selection = 0;
+        app.scroll_offset = 0;
+
+        // Down uses normal text scrolling and never changes the message
+        // selected for editing. The bottom lines remain reachable.
+        let selected = app.edit_selection;
+        for _ in 0..100 {
+            app.handle_global_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            terminal
+                .draw(|f| render_output(f, &mut app, f.area()))
+                .unwrap();
+        }
+        let visible = app.output_height as usize;
+        let max_scroll = app.cached_wrapped.len().saturating_sub(visible);
+        assert_eq!(app.scroll_offset as usize, max_scroll);
+        assert_eq!(app.edit_selection, selected, "Down changed message selection");
+
+        // PageDown also clamps at exactly the same real end.
+        app.scroll_offset = 0;
+        for _ in 0..20 {
+            app.handle_global_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+            terminal
+                .draw(|f| render_output(f, &mut app, f.area()))
+                .unwrap();
+        }
+        assert_eq!(app.scroll_offset as usize, max_scroll);
+        assert_eq!(app.edit_selection, selected, "PageDown changed message selection");
+
+        // End goes straight there too.
+        app.scroll_offset = 0;
+        app.handle_global_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        terminal
+            .draw(|f| render_output(f, &mut app, f.area()))
+            .unwrap();
+        assert_eq!(app.scroll_offset as usize, max_scroll);
+        assert_eq!(app.edit_selection, selected, "End changed message selection");
+
+        // Render at that offset and prove the final source line and the
+        // trailing blank line are reachable (not just the marker line).
+        terminal
+            .draw(|f| render_output(f, &mut app, f.area()))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let view: String = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(view.contains("final line 80"), "last line not visible:\n{view}");
+
+        // Up, PageUp, and Home are normal output scrolling too and do
+        // not turn into previous-message navigation.
+        app.handle_global_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        terminal.draw(|f| render_output(f, &mut app, f.area())).unwrap();
+        assert_eq!(app.scroll_offset as usize, max_scroll - 1);
+        app.handle_global_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        terminal.draw(|f| render_output(f, &mut app, f.area())).unwrap();
+        assert!(app.scroll_offset as usize <= max_scroll - 1);
+        app.handle_global_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        terminal.draw(|f| render_output(f, &mut app, f.area())).unwrap();
+        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.edit_selection, selected);
+    }
+
+    #[test]
+    fn edit_mode_hints_show_scroll_and_np_selection_keys() {
+        let mut app = test_app();
+        app.hintbar = true;
+        app.edit_mode = true;
+        app.status_message = "Editing context".to_string();
+        let backend = TestBackend::new(160, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let view: String = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(view.contains("N/P:Select"), "hint missing N/P:\n{view}");
+        assert!(view.contains("Arrows/PgUp/PgDn:Scroll"), "hint missing scroll keys:\n{view}");
+        assert!(view.contains("Editing context"), "status missing:\n{view}");
+        assert!(!view.contains("Arrows/PgUp/PgDn:Scroll  Enter/✎:Edit  Del/✖:Remove  F4/Esc:Done Editing context"));
+    }
+
+    #[test]
+    fn cross_click_opens_confirmation_and_remove_mouse_click_deletes() {
+        use crate::app::EditMarker;
+        use crate::ui::{ConfirmFocus, ConfirmHit};
+        let mut app = test_app();
+        app.hintbar = false;
+        app.messages = vec![ChatMessage::user("delete me".to_string())];
+        app.edit_mode = true;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        let cross = app
+            .edit_marker_hits
+            .iter()
+            .find(|h| h.marker == EditMarker::Delete)
+            .copied()
+            .expect("rendered cross hit region");
+        let before = app.messages.len();
+
+        // A real output-panel ✖ click must open the modal, not delete.
+        app.handle_click(cross.x + 1, cross.y, 80, 24);
+        assert!(app.show_delete_confirm, "✖ click did not open confirmation");
+        assert_eq!(app.messages.len(), before);
+        assert_eq!(app.delete_confirm_focus, ConfirmFocus::No);
+
+        // Locate Remove using the same ConfirmationBox hit-test as the
+        // renderer, then complete a press/release click.
+        let cb = app.delete_confirmation_box();
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut remove = None;
+        for y in 0..24 {
+            for x in 0..80 {
+                if cb.hit_test(x, y, area) == ConfirmHit::Yes {
+                    remove = Some((x, y));
+                    break;
+                }
+            }
+        }
+        let (x, y) = remove.expect("Remove button");
+        app.handle_click(x, y, 80, 24);
+        assert!(app.show_delete_confirm, "mouse-down must not delete yet");
+        assert_eq!(app.messages.len(), before);
+        app.handle_mouse_up(x, y, 80, 24);
+        assert!(!app.show_delete_confirm);
+        assert!(app.messages.is_empty(), "confirmed ✖ deletion did not happen");
+
+        // Regression: the next frame must not reuse the old cached
+        // message or its stale marker hit region.
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let view: String = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!view.contains("delete me"), "deleted text still rendered:\n{view}");
+        assert!(app.edit_marker_hits.is_empty(), "stale marker hit region survived deletion");
+        assert!(app.cached_output.is_empty(), "stale history cache survived deletion");
+    }
+
+    #[test]
+    fn same_length_message_edit_invalidates_render_cache() {
+        let mut app = test_app();
+        app.messages = vec![ChatMessage::user("before".to_string())];
+        app.edit_mode = true;
+        let initial = render_view(&mut app);
+        assert!(initial.contains("before"));
+        let revision = app.history_revision;
+
+        app.edit_selection = 0;
+        app.begin_message_edit();
+        app.textarea = ratatui_textarea::TextArea::default();
+        app.textarea.insert_str("after!"); // same byte length as "before"
+        app.commit_message_edit();
+
+        assert!(app.history_revision > revision);
+        assert_eq!(app.messages.len(), 1, "test requires unchanged message count");
+        let updated = render_view(&mut app);
+        assert!(updated.contains("after!"), "edited text not rendered:\n{updated}");
+        assert!(!updated.contains("before"), "old cached text still rendered:\n{updated}");
+    }
+
+    #[test]
+    fn delete_confirmation_renders_and_cancel_preserves_message() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.messages = vec![ChatMessage::user("keep me".to_string())];
+        app.edit_mode = true;
+        app.handle_global_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| super::ui(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let view: String = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(view.contains("Remove Message"), "dialog not rendered:\n{view}");
+        assert!(view.contains("Remove"), "Remove button missing:\n{view}");
+        assert!(view.contains("Cancel"), "Cancel button missing:\n{view}");
+        app.handle_global_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.show_delete_confirm);
+        assert_eq!(app.messages.len(), 1);
+    }
+
+    #[test]
+    fn msg_line_map_tracks_each_message() {
+        let mut app = test_app();
+        app.messages = vec![
+            ChatMessage::user("first".to_string()),
+            ChatMessage::assistant("second".to_string()),
+        ];
+        let _ = render_view(&mut app);
+        assert_eq!(app.cached_msg_lines.len(), 2);
+        // First message starts at line 0; second is further down.
+        assert_eq!(app.cached_msg_lines[0], 0);
+        assert!(app.cached_msg_lines[1] > 0);
     }
 }
