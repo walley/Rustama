@@ -159,7 +159,7 @@ Hand-rolled INI parser (no external crate). Files:
 
 ### LSP support — `LSP_PLAN.md` (IMPLEMENTED)
 
-Shipped as described in "Recent Changes" and the `app.rs`/`lsp.rs` bullets above; `LSP_PLAN.md` is kept as the design record (including deviations: `Connection::stdio()` not used, mock server is in-process). All stretch tools shipped (`lsp_definition` as `go_to_definition`, plus `lsp_hover`, `lsp_references`, `lsp_completion`). The only remaining follow-up from the plan is a diagnostics UI panel (Phase 4, was skipped).
+Shipped as described in "Recent Changes" and the `app.rs`/`lsp.rs` bullets above; `LSP_PLAN.md` is kept as the design record (including deviations: `Connection::stdio()` not used, mock server is in-process). All stretch tools shipped (`lsp_definition` as `go_to_definition`, plus `lsp_hover`, `lsp_references`, `lsp_completion`). 
 
 ## Notes for Future Development
 
