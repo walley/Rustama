@@ -755,26 +755,47 @@ fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
             }
         }
 
-        // In edit mode prepend the [✎] [✖] markers to each message's
-        // first line, so wrapping accounts for them and the hit-test
-        // columns match what is drawn. Markers are styled by which
-        // message is selected.
+        // In edit mode wrap each message as its own block and prepend the
+        // [✎] [✖] markers before wrapping. Source-line indices must never
+        // be used as wrapped-line indices: every continuation line shifts
+        // all following messages. Record the physical first row *after*
+        // wrapping the complete block, including the marker's own width.
         let mut edit_marker_widths = (0, 0);
         if app.edit_mode {
+            let mut wrapped = Vec::new();
+            let mut wrapped_msg_lines = Vec::with_capacity(app.messages.len());
             for (i, &first) in msg_first_lines.iter().enumerate() {
-                if let Some(line) = hist.get_mut(first) {
+                wrapped_msg_lines.push(wrapped.len());
+                let end = msg_first_lines
+                    .get(i + 1)
+                    .copied()
+                    .unwrap_or(hist.len());
+                let mut message_lines = hist[first..end].to_vec();
+                if let Some(line) = message_lines.first_mut() {
                     let selected = i == app.edit_selection;
                     let (decorated, edit_w, delete_w) =
                         decorate_edit_marker_line(line.clone(), selected, &app.theme);
                     *line = decorated;
                     edit_marker_widths = (edit_w, delete_w);
                 }
+                wrapped.extend(wrap_and_justify_lines(
+                    &message_lines,
+                    output_width,
+                    app.justify,
+                ));
             }
+            app.cached_output = wrapped;
+            app.cached_msg_lines = wrapped_msg_lines;
+            // Suppress the history wrapping pass below: this branch already
+            // produced the complete final layout (no request is streaming).
+            app.cached_streaming_len = streaming_len;
+            app.cached_streaming_thinking_len = streaming_thinking_len;
+        } else {
+            app.cached_output = hist;
+            app.cached_msg_lines = msg_first_lines;
         }
-        app.cached_output = hist;
         app.cached_msg_count = app.messages.len();
         app.cached_history_revision = app.history_revision;
-        app.cached_msg_lines = msg_first_lines;
         app.cached_edit_marker_widths = edit_marker_widths;
         app.cached_width = area.width;
     }
@@ -948,7 +969,9 @@ fn render_output(f: &mut Frame, app: &mut App, area: Rect) {
         x: area.x + area.width - 1,
         y: area.y,
         width: 1,
-        height: area.height,
+        height: area
+            .height
+            .min(f.area().height.saturating_sub(area.y)),
     };
 
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -3474,6 +3497,68 @@ mod edit_mode_render_tests {
             .unwrap();
         app.handle_click(cross.x + 1, cross.y, 80, 20);
         assert!(app.show_delete_confirm);
+    }
+
+    #[test]
+    fn marker_hits_follow_wrapping_offsets_and_actual_screen_rows() {
+        use crate::app::EditMarker;
+        let mut app = test_app();
+        app.justify = false;
+        app.edit_mode = true;
+        app.messages = (0..7)
+            .map(|i| {
+                ChatMessage::user(format!(
+                    "message {i}: {}",
+                    "several words which must wrap onto more physical rows ".repeat(4)
+                ))
+            })
+            .collect();
+        let backend = TestBackend::new(54, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let area = ratatui::layout::Rect::new(5, 2, 44, 28);
+                render_output(f, &mut app, area);
+            })
+            .unwrap();
+
+        assert!(app.cached_msg_lines[1] >= 3, "test must include wrapped lines");
+        assert_eq!(app.cached_msg_lines.len(), app.messages.len());
+        let buf = terminal.backend().buffer().clone();
+        assert!(app.edit_marker_hits.iter().all(|hit| hit.y < 28), "bad hit map: {:?}; origin={:?}; scroll={}; msg_lines={:?}; wrapped={}", app.edit_marker_hits, app.output_origin, app.scroll_offset, app.cached_msg_lines, app.cached_wrapped.len());
+        for hit in &app.edit_marker_hits {
+            assert!(hit.y < 28, "stale hit beyond test viewport: {hit:?}");
+            assert_eq!(
+                hit.y,
+                app.output_origin.1 + 1
+                    + (app.cached_msg_lines[hit.msg] - app.scroll_offset as usize) as u16
+            );
+            assert_eq!(buf[(hit.x, hit.y)].symbol(), "[");
+            let symbol = match hit.marker {
+                EditMarker::Edit => "\u{270E}",
+                EditMarker::Delete => "\u{2716}",
+            };
+            assert_eq!(buf[(hit.x + 1, hit.y)].symbol(), symbol);
+        }
+        let last_visible_msg = app
+            .edit_marker_hits
+            .iter()
+            .map(|hit| hit.msg)
+            .max()
+            .unwrap();
+        assert!(last_visible_msg >= 2, "test viewport should contain several markers");
+
+        // Clicking a later visible pencil must select precisely that
+        // physical row's message, not one several messages earlier.
+        let hit = app
+            .edit_marker_hits
+            .iter()
+            .find(|hit| hit.msg == last_visible_msg && hit.marker == EditMarker::Edit)
+            .copied()
+            .unwrap();
+        app.handle_click(hit.x + 1, hit.y, 60, 40);
+        assert!(app.editing_message);
+        assert_eq!(app.edit_selection, hit.msg);
     }
 
     #[test]
