@@ -1262,7 +1262,7 @@ fn render_hintbar(f: &mut Frame, app: &App, area: Rect) {
 
     let text = match app.input_mode {
         InputMode::Normal => format!(
-            " F5:Workflow  F9:Menu  F10:Quit  Ctrl+S:Save  Mouse:Scroll{}{}{}{}",
+            " F5:Continue  F6:Workflow  F9:Menu  F10:Quit  Ctrl+S:Save  Mouse:Scroll{}{}{}{}",
             focus_label, terminal_hint, resize_hint, stop_hint
         ),
         InputMode::Input => format!(
@@ -1330,7 +1330,7 @@ pub(crate) fn keybar_labels_for(app: &App) -> [(&'static str, &'static str); 10]
     let f4_label = if app.edit_mode { "Done" } else { "Edit" };
     if app.focus == Focus::Terminal {
         keybar_labels(
-            "Help", " ", " ", f4_label, " ", "Workflow", "Stop", f8_label, "PullDn", "Exit",
+            "Help", " ", " ", f4_label, "Continue", "Workflow", "Stop", f8_label, "PullDn", "Exit",
         )
     } else {
         keybar_labels(
@@ -1338,7 +1338,7 @@ pub(crate) fn keybar_labels_for(app: &App) -> [(&'static str, &'static str); 10]
             "Menu",
             " ",
             f4_label,
-            " ",
+            "Continue",
             "Workflow",
             "Stop",
             f8_label,
@@ -2842,7 +2842,7 @@ mod send_button_tests {
 
 #[cfg(test)]
 mod keybar_tests {
-    use super::{keybar_field_widths, render_keybar};
+    use super::{keybar_field_widths, keybar_labels_for, render_keybar};
     use crate::app::App;
     use crate::config::Config;
     use crate::ui::MC_GREEN;
@@ -2868,6 +2868,14 @@ mod keybar_tests {
             ("1", "Help"), ("2", " "), ("3", " "), ("4", " "), ("5", " "),
             ("6", "t"), ("7", "Stop"), ("8", f8), ("9", "PullDn"), ("10", "Exit"),
         ]
+    }
+
+    #[test]
+    fn f5_is_continue_and_workflow_is_f6() {
+        let app = test_app();
+        let labels = keybar_labels_for(&app);
+        assert_eq!(labels[4], ("5", "Continue"));
+        assert_eq!(labels[5], ("6", "Workflow"));
     }
 
     #[test]

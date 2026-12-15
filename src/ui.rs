@@ -1444,7 +1444,7 @@ impl MainMenu {
     pub fn item_names(&self) -> Vec<&'static str> {
         match self.active {
             ActiveMenu::File => vec!["New", "Load", "Save", "Export...", "\u{2500}", "Exit"],
-            ActiveMenu::Edit => vec!["Set Model", "Workflow... F5", "\u{2500}", "Theme...", "Settings...", "LSP..."],
+            ActiveMenu::Edit => vec!["Set Model", "Workflow... F6", "\u{2500}", "Theme...", "Settings...", "LSP..."],
             ActiveMenu::View => vec!["Terminal", "Hintbar"],
             ActiveMenu::Help => vec!["About"],
             ActiveMenu::None => vec![],

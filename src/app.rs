@@ -2064,12 +2064,12 @@ impl App {
         }
 
         match key.code {
-            // F4 (Edit), F6 (Workflow), F7 (Stop), F8 (Term/CloseTerm),
-            // F9 (Menu), F10 (Exit) — shared with the keybar mouse
-            // hit-test (`function_key_action`). Note: while the terminal
-            // panel holds keyboard focus these keys go to the PTY
-            // instead (see the terminal-focus block above).
-            KeyCode::F(n) if n == 4 || (6..=10).contains(&n) => {
+            // F4 (Edit), F5 (Continue), F6 (Workflow), F7 (Stop),
+            // F8 (Term/CloseTerm), F9 (Menu), F10 (Exit) — shared with
+            // the keybar mouse hit-test (`function_key_action`). Note:
+            // while the terminal panel holds keyboard focus these keys
+            // go to the PTY instead (see the terminal-focus block above).
+            KeyCode::F(n) if (4..=10).contains(&n) => {
                 self.function_key_action(n);
                 return;
             }
@@ -4682,6 +4682,32 @@ impl App {
         }
     }
 
+    /// F5 "Continue": resend the existing conversation without adding a
+    /// user message. Unlike automatic continuation this is always available
+    /// when idle: it is an explicit user action, so it neither consumes nor
+    /// is limited by the automatic-continuation budget.
+    pub fn continue_request(&mut self) {
+        if self.is_loading || self.response_rx.is_some() {
+            self.status_message = "⚠ Request in progress…".to_string();
+            return;
+        }
+        if !self
+            .messages
+            .iter()
+            .any(|message| matches!(message, ChatMessage::User { .. }))
+        {
+            self.status_message = "Nothing to continue — send a message first".to_string();
+            return;
+        }
+        self.messages
+            .push(ChatMessage::app("▶ Continuing (F5)".to_string()));
+        self.log_event("CONTINUE", "manual continuation requested (F5)");
+        // An empty override resends the current history verbatim, without
+        // adding a user message or nudging the model with "continue".
+        self.send_to_ollama_async_with(Some(String::new()));
+        self.autosave_session();
+    }
+
     /// Action behind keybar key `n` (1..=10). Shared by the F-key
     /// handler and keybar mouse clicks.
     fn function_key_action(&mut self, n: u8) {
@@ -4689,6 +4715,10 @@ impl App {
             4 => {
                 // Edit mode — ✎/✖ markers beside every context message.
                 self.toggle_edit_mode();
+            }
+            5 => {
+                // "Continue" — resend the current context after a stalled answer.
+                self.continue_request();
             }
             6 => {
                 // Workflow changer — opens the workflow dialog.
@@ -8283,6 +8313,62 @@ mod usage_tests {
             m,
             ChatMessage::App { text, .. } if text.contains("Auto-continue limit (3)")
         )));
+    }
+
+    #[test]
+    fn manual_continue_resends_history_without_using_auto_budget() {
+        let mut app = test_app();
+        app.ollama_url = "http://127.0.0.1:9".to_string();
+        app.max_retries = 0;
+        app.max_auto_continues = 0;
+        app.auto_continue_count = 7;
+        app.messages.push(ChatMessage::user("original request".to_string()));
+        app.messages
+            .push(ChatMessage::assistant("partial answer".to_string()));
+
+        app.handle_global_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+
+        assert!(app.is_loading);
+        assert_eq!(app.auto_continue_count, 7);
+        assert_eq!(
+            app.messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::User { .. }))
+                .count(),
+            1,
+            "F5 must resend history, not add a 'continue' user message"
+        );
+        assert!(app.messages.iter().any(
+            |message| matches!(message, ChatMessage::App { text, .. } if text == "▶ Continuing (F5)")
+        ));
+        app.stop_request();
+    }
+
+    #[test]
+    fn manual_continue_requires_history_and_an_idle_request_slot() {
+        let mut app = test_app();
+        app.continue_request();
+        assert!(!app.is_loading);
+        assert_eq!(app.status_message, "Nothing to continue — send a message first");
+
+        app.messages.push(ChatMessage::user("request".to_string()));
+        let history_len = app.messages.len();
+        app.is_loading = true;
+        app.continue_request();
+        assert_eq!(app.status_message, "⚠ Request in progress…");
+        assert_eq!(app.messages.len(), history_len);
+    }
+
+    #[test]
+    fn f5_continues_and_f6_still_opens_workflow() {
+        let mut app = test_app();
+        app.messages.push(ChatMessage::user("request".to_string()));
+        app.handle_global_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+        assert!(app.is_loading);
+        app.stop_request();
+
+        app.handle_global_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+        assert!(app.show_workflow_dialog);
     }
 
     #[test]
