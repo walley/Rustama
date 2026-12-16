@@ -8836,18 +8836,22 @@ fn retry_countdown(
     #[cfg(test)]
     let delay_secs = delay_secs.min(3);
     let ra_str = retry_after.map_or("none".to_string(), |v| format!("{}s", v));
+    let attempt_str = if max_retries > 0 {
+        format!("{}/{}", attempt + 1, max_retries)
+    } else {
+        format!("{}", attempt + 1)
+    };
     log_to_file(
         is_logging,
         log_file,
         session_id,
         "RETRY",
         &format!(
-            "{}, retry-after: {}, waiting: {}s (attempt {}/{})",
+            "{}, retry-after: {}, waiting: {}s (attempt {})",
             label,
             ra_str,
             delay_secs,
-            attempt + 1,
-            max_retries
+            attempt_str
         ),
     );
     for sec in 1..=delay_secs {
@@ -8855,11 +8859,11 @@ fn retry_countdown(
             return true;
         }
         let _ = tx.send(StreamChunk::StatusTick(format!(
-            "⏳ {}/{}s (attempt {}/{})",
+            "⏳ {} — {}/{}s (attempt {})",
+            label,
             sec,
             delay_secs,
-            attempt + 1,
-            max_retries
+            attempt_str
         )));
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -8871,6 +8875,10 @@ fn retry_countdown(
 enum SendOutcome {
     Response(reqwest::Response),
     Error(reqwest::Error),
+    HttpError {
+        status: reqwest::StatusCode,
+        body: String,
+    },
     Cancelled,
 }
 
@@ -8888,8 +8896,8 @@ async fn send_with_retry(
     session_id: &str,
     cancel: &AtomicBool,
 ) -> SendOutcome {
-    let mut last_err = None;
-    for attempt in 0..=max_retries {
+    let mut attempt = 0;
+    loop {
         if cancel.load(Ordering::Relaxed) {
             return SendOutcome::Cancelled;
         }
@@ -8898,6 +8906,57 @@ async fn send_with_retry(
             req = req.headers(h.clone());
         }
         match req.send().await {
+            Ok(resp) if resp.status().as_u16() == 503 => {
+                let response_body = resp.text().await.unwrap_or_default();
+                let overloaded = serde_json::from_str::<serde_json::Value>(&response_body)
+                    .ok()
+                    .and_then(|json| json.get("type")?.as_str().map(str::to_owned))
+                    .as_deref()
+                    == Some("Overloaded");
+                if overloaded
+                {
+                    // Router overload is transient and distinct from an
+                    // ordinary server failure. Always wait two minutes and
+                    // resend the exact same body, regardless of max_retries.
+                    // retry_countdown polls F7 once per second.
+                    if retry_countdown(
+                        "Model overloaded (503)",
+                        120,
+                        Some(120),
+                        attempt,
+                        max_retries,
+                        tx,
+                        is_logging,
+                        log_file,
+                        session_id,
+                        cancel,
+                    ) {
+                        return SendOutcome::Cancelled;
+                    }
+                    continue;
+                }
+                if attempt >= max_retries {
+                    return SendOutcome::HttpError {
+                        status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                        body: response_body,
+                    };
+                }
+                if retry_countdown(
+                    "Server error (503 Service Unavailable)",
+                    if attempt == 0 { 10 } else { 2u64.pow(attempt) + 1 },
+                    None,
+                    attempt,
+                    max_retries,
+                    tx,
+                    is_logging,
+                    log_file,
+                    session_id,
+                    cancel,
+                ) {
+                    return SendOutcome::Cancelled;
+                }
+                attempt = attempt.saturating_add(1);
+            }
             Ok(resp) if resp.status().as_u16() == 429 && attempt < max_retries => {
                 let retry_after = resp
                     .headers()
@@ -8926,6 +8985,7 @@ async fn send_with_retry(
                 ) {
                     return SendOutcome::Cancelled;
                 }
+                attempt = attempt.saturating_add(1);
                 continue;
             }
             Ok(resp) if resp.status().is_server_error() && attempt < max_retries => {
@@ -8950,11 +9010,11 @@ async fn send_with_retry(
                 ) {
                     return SendOutcome::Cancelled;
                 }
+                attempt = attempt.saturating_add(1);
                 continue;
             }
             Ok(resp) => return SendOutcome::Response(resp),
             Err(e) => {
-                last_err = Some(e);
                 if attempt < max_retries {
                     let delay_secs = if attempt == 0 {
                         10
@@ -8975,12 +9035,13 @@ async fn send_with_retry(
                     ) {
                         return SendOutcome::Cancelled;
                     }
+                    attempt = attempt.saturating_add(1);
                     continue;
                 }
+                return SendOutcome::Error(e);
             }
         }
     }
-    SendOutcome::Error(last_err.unwrap())
 }
 
 /// Heuristic: does this assistant text look like the model stopped right
@@ -9580,6 +9641,98 @@ mod tests {
                 msgs
             );
         });
+    }
+
+    #[test]
+    fn overloaded_503_waits_two_minutes_and_resends_same_request() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                while request.len() < header_end + content_length {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                bodies.push(request[header_end..header_end + content_length].to_vec());
+                let (status, response_body) = if attempt == 0 {
+                    ("503 Service Unavailable", r#"{"message":"router queue max_wait_ms limit reached","type":"Overloaded","code":503}"#)
+                } else {
+                    ("200 OK", r#"{"done":true}"#)
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    response_body.len(),
+                    response_body
+                )
+                .unwrap();
+            }
+            bodies
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = send_with_retry(
+                &reqwest::Client::new(),
+                reqwest::Method::POST,
+                &format!("http://{}/v1/chat/completions", addr),
+                None,
+                &serde_json::json!({"model": "test", "messages": [{"role": "user", "content": "continue"}]}),
+                0,
+                &tx,
+                false,
+                "",
+                "test",
+                &AtomicBool::new(false),
+            )
+            .await;
+            assert!(matches!(result, super::SendOutcome::Response(_)), "result was not a response");
+            drop(tx);
+            let ticks: Vec<String> = rx
+                .iter()
+                .filter_map(|message| match message {
+                    StreamChunk::StatusTick(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(ticks.iter().any(|text| text.contains("Model overloaded (503)")), "{ticks:?}");
+            // cfg(test) caps the actual sleep at 3s; production requests
+            // use the full 120-second countdown.
+            assert_eq!(ticks.first().map(String::as_str), Some("⏳ Model overloaded (503) — 1/3s (attempt 1)"));
+        });
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "overload retry must resend the same body");
     }
 
     #[test]
@@ -10890,6 +11043,11 @@ fn stream_chat_request(
                     // was streamed; just give up quietly (the app side
                     // already committed the stopped state).
                     log_to_file(is_logging, &log_file, &session_id, "REQUEST_CANCELLED", "stopped by user (F7)");
+                }
+                SendOutcome::HttpError { status, body } => {
+                    let msg = format!("HTTP {}: {}", status, truncate(&body, 200));
+                    log_to_file(is_logging, &log_file, &session_id, "HTTP_ERROR", &msg);
+                    let _ = tx.send(StreamChunk::Error(msg));
                 }
                 SendOutcome::Response(mut resp) => {
                     if !resp.status().is_success() {
