@@ -1733,6 +1733,11 @@ pub struct App {
     /// Token usage received mid-stream (via `StreamChunk::Stats`) that has not
     /// been committed to `token_stats` yet.
     last_stats: TokenStats,
+    /// Locally estimated prompt size for the latest request. Some providers
+    /// (notably NVIDIA) omit usage from streaming responses.
+    last_prompt_estimate: u64,
+    /// Locally estimated response size, used alongside the prompt estimate.
+    last_response_estimate: u64,
     /// Multi-language LSP manager (compiler feedback for the agentic tools).
     /// Holds one LSP client per language (rust-analyzer for .rs, Kotlin LSP
     /// for .kt/.kts). Stopped unless `lsp = on` or `kotlin_lsp = on` in the
@@ -1974,6 +1979,8 @@ impl App {
             auto_continue_count: 0,
             max_auto_continues: cfg.max_auto_continues,
             last_stats: TokenStats::default(),
+            last_prompt_estimate: 0,
+            last_response_estimate: 0,
             lsp: crate::lsp::LspManager::new(),
             lsp_enabled: cfg.lsp,
             lsp_server: cfg.lsp_server.clone(),
@@ -3120,12 +3127,14 @@ impl App {
                 match rx.try_recv() {
                     Ok(StreamChunk::Text(text)) => {
                         changed = true;
+                        self.last_response_estimate += estimate_json_tokens(&serde_json::json!(text));
                         self.streaming_text.push_str(&text);
                         self.retrying = false;
                         self.auto_scroll = true;
                     }
                     Ok(StreamChunk::Thinking(text)) => {
                         changed = true;
+                        self.last_response_estimate += estimate_json_tokens(&serde_json::json!(text));
                         self.streaming_thinking.push_str(&text);
                         self.retrying = false;
                         self.auto_scroll = true;
@@ -3507,6 +3516,8 @@ impl App {
         self.reroll_spinner();
         self.streaming_text.clear();
         self.streaming_thinking.clear();
+        self.last_stats = TokenStats::default();
+        self.last_response_estimate = 0;
         // Tool rounds also stream: the status bar throbber signals it.
 
         let model = self.model_name.clone();
@@ -3612,6 +3623,8 @@ impl App {
             }
         }
 
+        self.last_prompt_estimate = estimate_request_tokens(&api_messages, self.chat_mode);
+
         let url = self.ollama_url.clone();
         let model = self.model_name.clone();
         let cloud_model = self.cloud_models.iter().find(|m| m.name == model).cloned();
@@ -3700,6 +3713,8 @@ impl App {
         self.retrying = false;
         self.streaming_text.clear();
         self.streaming_thinking.clear();
+        self.last_stats = TokenStats::default();
+        self.last_response_estimate = 0;
         // No "Streaming response..." status message: the status bar's
         // throbber (🧘 → spinning) signals activity now.
         self.set_auto_scroll();
@@ -3808,6 +3823,8 @@ impl App {
                 }
             }
         }
+
+        self.last_prompt_estimate = estimate_request_tokens(&api_messages, self.chat_mode);
 
         let url = self.ollama_url.clone();
         let model = self.model_name.clone();
@@ -4133,6 +4150,9 @@ impl App {
         self.streaming_text.clear();
         self.streaming_thinking.clear();
         self.token_stats = TokenStats::default();
+        self.last_stats = TokenStats::default();
+        self.last_prompt_estimate = 0;
+        self.last_response_estimate = 0;
         self.session_usage = TokenStats::default();
         self.tool_round_count = 0;
         self.tool_call_count = 0;
@@ -7701,17 +7721,60 @@ impl App {
         }
     }
 
+    /// Latest context usage, preferring provider counts and falling back to
+    /// local estimates when a streaming provider omits usage. The boolean is
+    /// true when either component is estimated.
+    fn context_usage(&self) -> (u64, bool) {
+        let prompt_estimated = self.token_stats.prompt_tokens == 0 && self.last_prompt_estimate > 0;
+        let response_estimated =
+            self.token_stats.response_tokens == 0 && self.last_response_estimate > 0;
+        let prompt = if prompt_estimated {
+            self.last_prompt_estimate
+        } else {
+            self.token_stats.prompt_tokens
+        };
+        let response = if response_estimated {
+            self.last_response_estimate
+        } else {
+            self.token_stats.response_tokens
+        };
+        (prompt + response, prompt_estimated || response_estimated)
+    }
+
+    /// Effective context window for the current model, preferring an explicit
+    /// Ollama `num_ctx` override over the auto-detected native limit.
+    fn effective_context_length(&self) -> Option<u32> {
+        if self.cloud_models.iter().any(|m| m.name == self.model_name) {
+            None
+        } else {
+            self.params.num_ctx.or(self.ollama_ctx_length)
+        }
+    }
+
     fn slash_status(&self) -> String {
         let model_count = self.available_models.len();
         let msg_count = self.messages.len();
         let tool_calls = self.tool_call_log.len();
+        let (context_used, estimated) = self.context_usage();
+        let estimate_note = if estimated { " (estimated)" } else { "" };
+        let context = match self.effective_context_length() {
+            Some(max) => format!(
+                "{} / {} tokens ({:.0}%){}",
+                context_used,
+                max,
+                context_used as f64 / max as f64 * 100.0,
+                estimate_note
+            ),
+            None => format!("{} tokens{}", context_used, estimate_note),
+        };
         let p = &self.params;
         format!(
-            "Status:\n  Session ID:    {}\n  Session Name:  {}\n  Model:         {}\n  Messages:      {}\n  Logging:       {}\n  Log file:      {}\n  Mode:          {}\n  Available:     {} model(s)\n  Tool calls:    {}\n  System prompt: {}\n  Temperature:   {}\n  Top_p:         {}\n  Top_k:         {}\n  Freq penalty:  {}\n  Pres penalty:  {}\n  Max tokens:    {}\n  Effort:        {}\n  Seed:          {}\n  Justify:       {}",
+            "Status:\n  Session ID:    {}\n  Session Name:  {}\n  Model:         {}\n  Messages:      {}\n  Context:       {}\n  Logging:       {}\n  Log file:      {}\n  Mode:          {}\n  Available:     {} model(s)\n  Tool calls:    {}\n  System prompt: {}\n  Temperature:   {}\n  Top_p:         {}\n  Top_k:         {}\n  Freq penalty:  {}\n  Pres penalty:  {}\n  Max tokens:    {}\n  Effort:        {}\n  Seed:          {}\n  Justify:       {}",
             self.session_id,
             self.session_name,
             self.model_name,
             msg_count,
+            context,
             if self.is_logging { "ON" } else { "OFF" },
             self.log_file,
             self.chat_mode.label(),
@@ -7829,6 +7892,14 @@ impl App {
 
     pub fn format_token_stats(&self) -> String {
         let s = &self.token_stats;
+        let output_estimated =
+            s.response_tokens == 0 && self.last_response_estimate > 0;
+        let response_tokens = if output_estimated {
+            self.last_response_estimate
+        } else {
+            s.response_tokens
+        };
+        let output_note = if output_estimated { "~" } else { "" };
         let mut parts = Vec::new();
 
         // Output tokens with max and percentage for cloud models
@@ -7841,19 +7912,22 @@ impl App {
 
         if let Some(max) = max_output {
             if max > 0 {
-                let pct = s.response_tokens as f64 / max as f64 * 100.0;
-                parts.push(format!("{}/{} ({:.0}%)", s.response_tokens, max, pct));
+                let pct = response_tokens as f64 / max as f64 * 100.0;
+                parts.push(format!("{}{}/{} ({:.0}%)", output_note, response_tokens, max, pct));
             } else {
-                parts.push(format!("out:{}", s.response_tokens));
+                parts.push(format!("out:{}{}", output_note, response_tokens));
             }
         } else {
             // Ollama or unknown — just show count
-            parts.push(format!("out:{}", s.response_tokens));
+            parts.push(format!("out:{}{}", output_note, response_tokens));
         }
 
         if s.prompt_tokens > 0 {
             parts.push(format!("prompt:{}", s.prompt_tokens));
+        } else if self.last_prompt_estimate > 0 {
+            parts.push(format!("prompt:~{}", self.last_prompt_estimate));
         }
+
         if s.cached_tokens > 0 {
             parts.push(format!("cached:{}", s.cached_tokens));
         }
@@ -7864,13 +7938,15 @@ impl App {
             parts.push(format!("{:.1} tok/s", s.tokens_per_sec));
         }
 
-        // Context window usage (Ollama models)
-        if let Some(ctx_max) = self.ollama_ctx_length {
-            if ctx_max > 0 {
-                let used = s.prompt_tokens + s.response_tokens;
-                let pct = used as f64 / ctx_max as f64 * 100.0;
-                parts.push(format!("ctx:{}/{} ({:.0}%)", used, ctx_max, pct));
-            }
+        // Context window usage, estimated locally if the provider omits usage.
+        let (used, estimated) = self.context_usage();
+        if let Some(ctx_max) = self.effective_context_length() {
+            let note = if estimated { " est." } else { "" };
+            let pct = used as f64 / ctx_max as f64 * 100.0;
+            parts.push(format!("ctx:{}/{} ({:.0}%){}", used, ctx_max, pct, note));
+        } else if used > 0 || estimated {
+            let note = if estimated { " est." } else { "" };
+            parts.push(format!("ctx:{}{}", used, note));
         }
 
         // Running session cost once the model has pricing configured and
@@ -8114,6 +8190,73 @@ mod usage_tests {
     fn session_usage_formats_empty() {
         let app = test_app();
         assert_eq!(app.format_session_usage(), "no usage yet");
+        assert!(app.slash_status().contains("Context:       0 tokens"));
+    }
+
+    #[test]
+    fn status_shows_latest_context_usage_and_limit() {
+        let mut app = test_app();
+        app.token_stats = TokenStats {
+            prompt_tokens: 700,
+            response_tokens: 50,
+            ..TokenStats::default()
+        };
+        app.ollama_ctx_length = Some(2_000);
+
+        let status = app.slash_status();
+        assert!(
+            status.contains("Context:       750 / 2000 tokens (38%)"),
+            "{status}"
+        );
+        assert!(app.format_token_stats().contains("ctx:750/2000 (38%)"));
+    }
+
+    #[test]
+    fn status_estimates_context_when_provider_omits_usage() {
+        let mut app = test_app();
+        app.last_prompt_estimate = 123;
+        app.last_response_estimate = 17;
+
+        assert_eq!(app.context_usage(), (140, true));
+        assert!(app.slash_status().contains("Context:       140 tokens (estimated)"));
+        assert!(app.format_token_stats().contains("ctx:140 est."));
+        // Estimated context is not usage suitable for cost accounting.
+        assert!(!app.session_usage.has_usage());
+    }
+
+    #[test]
+    fn provider_usage_takes_precedence_over_estimates() {
+        let mut app = test_app();
+        app.last_prompt_estimate = 999;
+        app.last_response_estimate = 999;
+        app.token_stats = TokenStats {
+            prompt_tokens: 700,
+            response_tokens: 50,
+            ..TokenStats::default()
+        };
+
+        assert_eq!(app.context_usage(), (750, false));
+        assert!(!app.slash_status().contains("estimated"));
+    }
+
+    #[test]
+    fn request_estimate_includes_messages_and_tool_definitions() {
+        let messages = vec![serde_json::json!({"role": "user", "content": "hello world"})];
+        let chat = estimate_request_tokens(&messages, ChatMode::Chat);
+        let coder = estimate_request_tokens(&messages, ChatMode::Coder);
+
+        assert!(chat > 1);
+        assert!(coder > chat);
+    }
+
+    #[test]
+    fn status_context_prefers_explicit_ollama_limit() {
+        let mut app = test_app();
+        app.params.num_ctx = Some(1_000);
+        app.ollama_ctx_length = Some(2_000);
+
+        assert!(app.slash_status().contains("Context:       0 / 1000 tokens (0%)"));
+        assert!(app.format_token_stats().contains("ctx:0/1000 (0%)"));
     }
 
     #[test]
@@ -8789,6 +8932,46 @@ const ASSISTANT_TOOLS: &[&str] = &[
     "web_search",
 ];
 */
+
+/// Estimates the number of prompt tokens in a serialized JSON value.
+/// Model tokenizers differ, so this deliberately remains a lightweight
+/// approximation: non-whitespace characters plus word boundaries, with
+/// roughly four characters per token as a ceiling.
+fn estimate_json_tokens(value: &serde_json::Value) -> u64 {
+    fn walk(value: &serde_json::Value, chars: &mut u64, words: &mut u64) {
+        match value {
+            serde_json::Value::String(s) => {
+                *chars += s.chars().count() as u64;
+                *words += s.split_whitespace().count() as u64;
+            }
+            serde_json::Value::Array(values) => {
+                *chars += values.len() as u64 * 4;
+                for value in values {
+                    walk(value, chars, words);
+                }
+            }
+            serde_json::Value::Object(values) => {
+                *chars += values.len() as u64 * 12;
+                for (key, value) in values {
+                    *chars += key.chars().count() as u64;
+                    walk(value, chars, words);
+                }
+            }
+            _ => *chars += value.to_string().chars().count() as u64,
+        }
+    }
+
+    let mut chars = 0;
+    let mut words = 0;
+    walk(value, &mut chars, &mut words);
+    (chars / 4).max(words).max(1)
+}
+
+fn estimate_request_tokens(api_messages: &[serde_json::Value], mode: ChatMode) -> u64 {
+    let messages = serde_json::Value::Array(api_messages.to_vec());
+    let tools = tools_for_mode(mode).map(serde_json::Value::Array);
+    estimate_json_tokens(&messages).saturating_add(tools.as_ref().map_or(0, estimate_json_tokens))
+}
 
 // The tool definitions for a workflow mode. `Chat` gets none,
 // `Assistant` `Coder` the full set.
